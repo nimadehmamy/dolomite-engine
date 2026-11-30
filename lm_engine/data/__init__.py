@@ -15,6 +15,7 @@ from .debug import DebugDataset
 from .huggingface import HuggingFaceDataset
 from .instruction_tuning import AlpacaDataset, DollyDataset, SlimOrcaDataset
 from .megatron import get_megatron_gpt_dataloaders
+from .flat_memmap import FlatMemmapDataset, get_flat_memmap_dataloaders
 from .sampler import BlendedDistributedSampler
 from .sst2 import SST2Dataset
 from .byte_megatron_dataset import ByteMegatronDataset
@@ -158,6 +159,8 @@ def get_pretraining_dataloaders(
 ) -> tuple[ResumableDataLoader, list[ResumableDataLoader], list[ResumableDataLoader]]:
     if args.datasets[0].class_name == "MegatronDataset":
         dataloaders = get_megatron_gpt_dataloaders(args, tokenizer, consumed_samples=consumed_samples)
+    elif args.datasets[0].class_name == "FlatMemmapDataset":
+        dataloaders = get_flat_memmap_dataloaders(args, consumed_samples=consumed_samples)
     else:
         raise ValueError(f"unexpected dataloader class ({args.datasets[0].class_name})")
 

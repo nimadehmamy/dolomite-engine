@@ -144,7 +144,7 @@ def get_model_tflops(
         return 0
 
     b = batch_size
-    s = sequence_length
+    s = max(1, sequence_length // getattr(config, "total_stride", 1))
     h = config.hidden_size
     v = config.vocab_size
 

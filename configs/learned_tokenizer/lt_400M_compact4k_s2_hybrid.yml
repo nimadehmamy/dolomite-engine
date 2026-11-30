@@ -1,0 +1,278 @@
+# Winner #2 (Context Compression + Highest Throughput): Compact-4k Stride-2 Hybrid U-Net (394.99M total: 2.10M emb + 23.75M tok/detok + 369.14M 22L backbone).
+# ~6.65 bytes/latent (1.44x context compression above GPT-2 BPE)! 8192 pcs -> 4096 backbone latents (~27.3 KB/seq).
+# 8x H100: mbs=6 x ga=2 x 8192 pcs = 786,432 pcs/step (2.62 MB/step) x 17663 steps = 46.2 GB UTF-8.
+datasets:
+- class_name: MegatronDataset
+  data_name: Megatron
+  data_sampling_ratio: 1
+  class_args:
+    eval_steps: 8
+    data_cache_path: /proj/dmfexp/nima/.cache/megatron_lt/lt_400M_compact4k_s2_hybrid
+    train_data_path:
+    - /proj/dmfexp/nima/datasets/fineweb_edu_lt_10BT/fineweb_edu_compact4k_train
+    val_data_path:
+    - /proj/dmfexp/nima/datasets/fineweb_edu_lt_10BT/fineweb_edu_compact4k_val
+    test_data_path:
+    - /proj/dmfexp/nima/datasets/fineweb_edu_lt_10BT/fineweb_edu_compact4k_val
+    sequence_length: 8192
+tokenizer_args:
+  tokenizer_name: tokenizers/compact4k
+model_args:
+  model_class: AutoModelForCausalLM
+  pretrained_config:
+    model_type: learned_tokenizer
+    vocab_size: 4096
+    d_local: 512
+    hidden_size: 1024
+    num_layers: 22
+    max_position_embeddings: 4096
+    normalization_function: rmsnorm
+    layer_norm_epsilon: 1.0e-05
+    position_embedding_type: rope
+    rope_dim: 64
+    initializer_range: 0.02
+    init_method: normal
+    tie_word_embeddings: true
+    bos_token_id: 4095
+    eos_token_id: 4095
+    pad_token_id: 4095
+    strides:
+    - 2
+    stage_kernels:
+    - 4
+    block_type: hybrid
+    enc_pre_layers: 2
+    stage_post_layers: 1
+    dec_post_layers: 2
+    res_kernel_size: 5
+    local_n_heads: 8
+    local_window_size: 16
+    use_conv_stride: true
+    direct_input_concat: true
+    use_unet_skips: true
+    bytes_per_token: 3.326
+    sequence_mixer_blocks:
+    - sequence_mixer_type: softmax_attention
+      num_attention_heads: 16
+      num_key_value_heads: 16
+      add_bias: false
+    - sequence_mixer_type: softmax_attention
+      num_attention_heads: 16
+      num_key_value_heads: 16
+      add_bias: false
+    - sequence_mixer_type: softmax_attention
+      num_attention_heads: 16
+      num_key_value_heads: 16
+      add_bias: false
+    - sequence_mixer_type: softmax_attention
+      num_attention_heads: 16
+      num_key_value_heads: 16
+      add_bias: false
+    - sequence_mixer_type: softmax_attention
+      num_attention_heads: 16
+      num_key_value_heads: 16
+      add_bias: false
+    - sequence_mixer_type: softmax_attention
+      num_attention_heads: 16
+      num_key_value_heads: 16
+      add_bias: false
+    - sequence_mixer_type: softmax_attention
+      num_attention_heads: 16
+      num_key_value_heads: 16
+      add_bias: false
+    - sequence_mixer_type: softmax_attention
+      num_attention_heads: 16
+      num_key_value_heads: 16
+      add_bias: false
+    - sequence_mixer_type: softmax_attention
+      num_attention_heads: 16
+      num_key_value_heads: 16
+      add_bias: false
+    - sequence_mixer_type: softmax_attention
+      num_attention_heads: 16
+      num_key_value_heads: 16
+      add_bias: false
+    - sequence_mixer_type: softmax_attention
+      num_attention_heads: 16
+      num_key_value_heads: 16
+      add_bias: false
+    - sequence_mixer_type: softmax_attention
+      num_attention_heads: 16
+      num_key_value_heads: 16
+      add_bias: false
+    - sequence_mixer_type: softmax_attention
+      num_attention_heads: 16
+      num_key_value_heads: 16
+      add_bias: false
+    - sequence_mixer_type: softmax_attention
+      num_attention_heads: 16
+      num_key_value_heads: 16
+      add_bias: false
+    - sequence_mixer_type: softmax_attention
+      num_attention_heads: 16
+      num_key_value_heads: 16
+      add_bias: false
+    - sequence_mixer_type: softmax_attention
+      num_attention_heads: 16
+      num_key_value_heads: 16
+      add_bias: false
+    - sequence_mixer_type: softmax_attention
+      num_attention_heads: 16
+      num_key_value_heads: 16
+      add_bias: false
+    - sequence_mixer_type: softmax_attention
+      num_attention_heads: 16
+      num_key_value_heads: 16
+      add_bias: false
+    - sequence_mixer_type: softmax_attention
+      num_attention_heads: 16
+      num_key_value_heads: 16
+      add_bias: false
+    - sequence_mixer_type: softmax_attention
+      num_attention_heads: 16
+      num_key_value_heads: 16
+      add_bias: false
+    - sequence_mixer_type: softmax_attention
+      num_attention_heads: 16
+      num_key_value_heads: 16
+      add_bias: false
+    - sequence_mixer_type: softmax_attention
+      num_attention_heads: 16
+      num_key_value_heads: 16
+      add_bias: false
+    mlp_blocks:
+    - mlp_type: MLP
+      activation_function: swiglu
+      intermediate_size: 4096
+      add_bias: false
+    - mlp_type: MLP
+      activation_function: swiglu
+      intermediate_size: 4096
+      add_bias: false
+    - mlp_type: MLP
+      activation_function: swiglu
+      intermediate_size: 4096
+      add_bias: false
+    - mlp_type: MLP
+      activation_function: swiglu
+      intermediate_size: 4096
+      add_bias: false
+    - mlp_type: MLP
+      activation_function: swiglu
+      intermediate_size: 4096
+      add_bias: false
+    - mlp_type: MLP
+      activation_function: swiglu
+      intermediate_size: 4096
+      add_bias: false
+    - mlp_type: MLP
+      activation_function: swiglu
+      intermediate_size: 4096
+      add_bias: false
+    - mlp_type: MLP
+      activation_function: swiglu
+      intermediate_size: 4096
+      add_bias: false
+    - mlp_type: MLP
+      activation_function: swiglu
+      intermediate_size: 4096
+      add_bias: false
+    - mlp_type: MLP
+      activation_function: swiglu
+      intermediate_size: 4096
+      add_bias: false
+    - mlp_type: MLP
+      activation_function: swiglu
+      intermediate_size: 4096
+      add_bias: false
+    - mlp_type: MLP
+      activation_function: swiglu
+      intermediate_size: 4096
+      add_bias: false
+    - mlp_type: MLP
+      activation_function: swiglu
+      intermediate_size: 4096
+      add_bias: false
+    - mlp_type: MLP
+      activation_function: swiglu
+      intermediate_size: 4096
+      add_bias: false
+    - mlp_type: MLP
+      activation_function: swiglu
+      intermediate_size: 4096
+      add_bias: false
+    - mlp_type: MLP
+      activation_function: swiglu
+      intermediate_size: 4096
+      add_bias: false
+    - mlp_type: MLP
+      activation_function: swiglu
+      intermediate_size: 4096
+      add_bias: false
+    - mlp_type: MLP
+      activation_function: swiglu
+      intermediate_size: 4096
+      add_bias: false
+    - mlp_type: MLP
+      activation_function: swiglu
+      intermediate_size: 4096
+      add_bias: false
+    - mlp_type: MLP
+      activation_function: swiglu
+      intermediate_size: 4096
+      add_bias: false
+    - mlp_type: MLP
+      activation_function: swiglu
+      intermediate_size: 4096
+      add_bias: false
+    - mlp_type: MLP
+      activation_function: swiglu
+      intermediate_size: 4096
+      add_bias: false
+tuning_args:
+  tuning_method: pretraining
+save_args:
+  save_path: /proj/dmfexp/nima/checkpoints/learned_tokenizer/lt_400M_compact4k_s2_hybrid
+  save_interval: 500
+  max_to_keep: 2
+  token_milestones_b:
+  - 2
+  - 5
+  - 10
+load_args:
+  load_path: /proj/dmfexp/nima/checkpoints/learned_tokenizer/lt_400M_compact4k_s2_hybrid
+logging_args:
+  log_interval: 10
+  experiments_tracker_name: wandb
+  wandb_args:
+    project: learned-tokenizer-400m-fineweb
+    name: lt_400M_compact4k_s2_hybrid
+training_parameters:
+  num_training_steps: 17663
+  eval_interval: 500
+  eval_during_training: true
+  micro_batch_size: 6
+  gradient_accumulation_steps: 2
+  gradient_clipping: 1.0
+optimizer_args:
+  class_name: TorchAdamW
+  class_args:
+    lr: 0.001
+    weight_decay: 0.1
+    betas:
+    - 0.9
+    - 0.95
+    eps: 1.0e-08
+lr_scheduler_args:
+  lr_decay_style: cosine
+  lr_decay_factor: 0.1
+  num_warmup_steps: 500
+  num_constant_steps: 13631
+  num_decay_steps: 3532
+mixed_precision_args:
+  dtype: bf16
+distributed_args:
+  fsdp_algorithm: 2
+  gradient_checkpointing_method: block
+  torch_compile: true
+  stage: 0

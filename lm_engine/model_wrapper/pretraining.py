@@ -417,6 +417,10 @@ class ModelWrapperForPretraining(ModelWrapper):
         if register_attn_balance_loss is not None:
             output["register_attn_balance_loss"] = register_attn_balance_loss
 
+        bpt = getattr(cfg, "bytes_per_token", None)
+        if bpt is not None and bpt > 0:
+            output["bpb"] = lm_loss.detach() / (math.log(2.0) * float(bpt))
+
         return output
 
     def get_extra_metrics(self) -> dict:

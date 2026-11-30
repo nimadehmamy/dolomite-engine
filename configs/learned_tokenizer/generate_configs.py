@@ -1,0 +1,571 @@
+#!/usr/bin/env python3
+"""Generate exact parameter-matched (~400M) H100 YAML configs for the Learned-Tokenizer FineWeb-Edu suite.
+
+Target budget (8x H100 default): ~46.2 GB of raw UTF-8 FineWeb-Edu text (~10.0B GPT-2 BPE tokens).
+Every arm uses:
+  - Identical backbone sequence length: 4096 tokens/latents
+  - Exact byte-matched total training data (~46.2 GB raw UTF-8)
+  - FSDP-2 (stage 2), block gradient checkpointing, torch.compile=true, bf16
+  - Exact `bytes_per_token` so W&B & stdout log apple-to-apple `train-bpb` and `val-bpb`!
+"""
+
+from __future__ import annotations
+
+from pathlib import Path
+import yaml
+
+OUT_DIR = Path(__file__).resolve().parent
+
+
+def make_backbone_blocks(num_layers: int, hidden_size: int = 1024, intermediate_size: int = 4096, num_heads: int = 16):
+    seq_blocks = [
+        {
+            "sequence_mixer_type": "softmax_attention",
+            "num_attention_heads": num_heads,
+            "num_key_value_heads": num_heads,
+            "add_bias": False,
+        }
+        for _ in range(num_layers)
+    ]
+    mlp_blocks = [
+        {
+            "mlp_type": "MLP",
+            "activation_function": "swiglu",
+            "intermediate_size": intermediate_size,
+            "add_bias": False,
+        }
+        for _ in range(num_layers)
+    ]
+    return seq_blocks, mlp_blocks
+
+
+def build_h100_config(
+    name: str,
+    comment: str,
+    model_cfg: dict,
+    tokenizer_name: str,
+    train_data_prefix: str,
+    val_data_prefix: str,
+    seq_len: int,
+    micro_batch_size: int,
+    grad_accum: int,
+    num_steps: int,
+    warmup_steps: int,
+    decay_steps: int,
+    lr: float = 1.0e-3,
+    wandb_project: str = "learned-tokenizer-400m-fineweb",
+) -> tuple[str, dict]:
+    cfg = {
+        "datasets": [
+            {
+                "class_name": "MegatronDataset",
+                "data_name": "Megatron",
+                "data_sampling_ratio": 1,
+                "class_args": {
+                    "eval_steps": 8,
+                    "data_cache_path": f"/proj/dmfexp/nima/.cache/megatron_lt/{name}",
+                    "train_data_path": [train_data_prefix],
+                    "val_data_path": [val_data_prefix],
+                    "test_data_path": [val_data_prefix],
+                    "sequence_length": seq_len,
+                },
+            }
+        ],
+        "tokenizer_args": {
+            "tokenizer_name": tokenizer_name,
+        },
+        "model_args": {
+            "model_class": "AutoModelForCausalLM",
+            "pretrained_config": model_cfg,
+        },
+        "tuning_args": {
+            "tuning_method": "pretraining",
+        },
+        "save_args": {
+            "save_path": f"/proj/dmfexp/nima/checkpoints/learned_tokenizer/{name}",
+            "save_interval": 500,
+            "max_to_keep": 2,
+            "token_milestones_b": [2, 5, 10],
+        },
+        "load_args": {
+            "load_path": f"/proj/dmfexp/nima/checkpoints/learned_tokenizer/{name}",
+        },
+        "logging_args": {
+            "log_interval": 10,
+            "experiments_tracker_name": "wandb",
+            "wandb_args": {
+                "project": wandb_project,
+                "name": name,
+            },
+        },
+        "training_parameters": {
+            "num_training_steps": num_steps,
+            "eval_interval": 500,
+            "eval_during_training": True,
+            "micro_batch_size": micro_batch_size,
+            "gradient_accumulation_steps": grad_accum,
+            "gradient_clipping": 1.0,
+        },
+        "optimizer_args": {
+            "class_name": "TorchAdamW",
+            "class_args": {
+                "lr": lr,
+                "weight_decay": 0.1,
+                "betas": [0.9, 0.95],
+                "eps": 1.0e-8,
+            },
+        },
+        "lr_scheduler_args": {
+            "lr_decay_style": "cosine",
+            "lr_decay_factor": 0.1,
+            "num_warmup_steps": warmup_steps,
+            "num_constant_steps": max(0, num_steps - warmup_steps - decay_steps),
+            "num_decay_steps": decay_steps,
+        },
+        "mixed_precision_args": {
+            "dtype": "bf16",
+        },
+        "distributed_args": {
+            "fsdp_algorithm": 2,
+            "gradient_checkpointing_method": "block",
+            "torch_compile": True,
+            "stage": 0,
+        },
+    }
+    return comment, cfg
+
+
+def write_yaml(path: Path, comment: str, data: dict) -> None:
+    header = "\n".join(f"# {line}" for line in comment.strip().splitlines()) + "\n"
+    body = yaml.safe_dump(data, sort_keys=False, default_flow_style=False)
+    path.write_text(header + body)
+    print(f"Wrote {path.name}")
+
+
+def main() -> None:
+    data_root = "/proj/dmfexp/nima/datasets/fineweb_edu_lt_10BT"
+    target_bytes = 46.2e9  # ~46.2 GB raw UTF-8 text (~10.0B GPT-2 BPE tokens)
+    n_gpus = 8
+
+    # Exact FineWeb-Edu bytes_per_token ratios
+    BPT_GPT2 = 4.6197
+    BPT_CL100K = 4.7473
+    BPT_C4K = 3.3260
+    BPT_BYTES = 1.0000
+
+    # --- 1) Baseline #0a: GPT-2 50k BPE (403.9M params, 21L) ---
+    # 8 GPUs * mbs=8 * ga=2 * 4096 tok = 524,288 tok/step = 2.422 MB/step -> 19,075 steps = 46.2 GB
+    sm, mlp = make_backbone_blocks(21)
+    m_gpt2 = {
+        "model_type": "gpt_base",
+        "vocab_size": 50304,
+        "hidden_size": 1024,
+        "num_layers": 21,
+        "max_position_embeddings": 4096,
+        "normalization_function": "rmsnorm",
+        "layer_norm_epsilon": 1.0e-5,
+        "position_embedding_type": "rope",
+        "rope_dim": 64,
+        "initializer_range": 0.02,
+        "init_method": "normal",
+        "tie_word_embeddings": True,
+        "num_iterations": 0,
+        "num_pre_layers": 0,
+        "num_post_layers": 0,
+        "bos_token_id": 50256,
+        "eos_token_id": 50256,
+        "pad_token_id": 50256,
+        "bytes_per_token": BPT_GPT2,
+        "sequence_mixer_blocks": sm,
+        "mlp_blocks": mlp,
+    }
+    steps_gpt2 = int(round(target_bytes / (n_gpus * 8 * 2 * 4096 * BPT_GPT2)))
+    write_yaml(
+        OUT_DIR / "lt_400M_bpe_gpt2.yml",
+        *build_h100_config(
+            name="lt_400M_bpe_gpt2",
+            comment=(
+                "Baseline #0a: Standard Dense GPT-2 50k BPE (403.88M total: 51.51M emb + 352.36M 21L backbone).\n"
+                f"8x H100: mbs=8 x ga=2 x 4096 tok = 524,288 tok/step (2.42 MB/step) x {steps_gpt2} steps = 46.2 GB UTF-8 (~10.0B BPE tok)."
+            ),
+            model_cfg=m_gpt2,
+            tokenizer_name="tokenizers/gpt2",
+            train_data_prefix=f"{data_root}/fineweb_edu_gpt2_train",
+            val_data_prefix=f"{data_root}/fineweb_edu_gpt2_val",
+            seq_len=4096,
+            micro_batch_size=8,
+            grad_accum=2,
+            num_steps=steps_gpt2,
+            warmup_steps=500,
+            decay_steps=max(1000, steps_gpt2 // 5),
+        ),
+    )
+
+    # --- 2) Baseline #0b: cl100k / Granite 100k BPE (404.8M params, 18L) ---
+    sm, mlp = make_backbone_blocks(18)
+    m_cl100k = {
+        "model_type": "gpt_base",
+        "vocab_size": 100352,
+        "hidden_size": 1024,
+        "num_layers": 18,
+        "max_position_embeddings": 4096,
+        "normalization_function": "rmsnorm",
+        "layer_norm_epsilon": 1.0e-5,
+        "position_embedding_type": "rope",
+        "rope_dim": 64,
+        "initializer_range": 0.02,
+        "init_method": "normal",
+        "tie_word_embeddings": True,
+        "num_iterations": 0,
+        "num_pre_layers": 0,
+        "num_post_layers": 0,
+        "bos_token_id": 100257,
+        "eos_token_id": 100257,
+        "pad_token_id": 100256,
+        "bytes_per_token": BPT_CL100K,
+        "sequence_mixer_blocks": sm,
+        "mlp_blocks": mlp,
+    }
+    steps_cl100k = int(round(target_bytes / (n_gpus * 4 * 4 * 4096 * BPT_CL100K)))
+    write_yaml(
+        OUT_DIR / "lt_400M_bpe_cl100k.yml",
+        *build_h100_config(
+            name="lt_400M_bpe_cl100k",
+            comment=(
+                "Baseline #0b: Standard Dense cl100k/Granite 100k BPE (404.79M total: 102.76M emb + 302.03M 18L backbone).\n"
+                f"8x H100: mbs=4 x ga=4 x 4096 tok = 524,288 tok/step (2.49 MB/step) x {steps_cl100k} steps = 46.2 GB UTF-8."
+            ),
+            model_cfg=m_cl100k,
+            tokenizer_name="/proj/dmfexp/datasets-shared/granite-4-cmix-FULL/tokenizers/granite-4.0-tiktoken",
+            train_data_prefix=f"{data_root}/fineweb_edu_cl100k_train",
+            val_data_prefix=f"{data_root}/fineweb_edu_cl100k_val",
+            seq_len=4096,
+            micro_batch_size=4,
+            grad_accum=4,
+            num_steps=steps_cl100k,
+            warmup_steps=500,
+            decay_steps=max(1000, steps_cl100k // 5),
+        ),
+    )
+
+    # --- 3) Winner #1: Compact-4k + Pure Causal Conv1D (s=1, 393.8M params, 23L) ---
+    # 8 GPUs * mbs=8 * ga=3 * 4096 pcs = 786,432 pcs/step = 2.616 MB/step -> ~17,663 steps = 46.2 GB
+    sm, mlp = make_backbone_blocks(23)
+    m_c4k_conv = {
+        "model_type": "learned_tokenizer",
+        "vocab_size": 4096,
+        "d_local": 512,
+        "hidden_size": 1024,
+        "num_layers": 23,
+        "max_position_embeddings": 4096,
+        "normalization_function": "rmsnorm",
+        "layer_norm_epsilon": 1.0e-5,
+        "position_embedding_type": "rope",
+        "rope_dim": 64,
+        "initializer_range": 0.02,
+        "init_method": "normal",
+        "tie_word_embeddings": True,
+        "bos_token_id": 4095,
+        "eos_token_id": 4095,
+        "pad_token_id": 4095,
+        "strides": [1],
+        "block_type": "conv",
+        "enc_pre_layers": 2,
+        "dec_post_layers": 1,
+        "res_kernel_size": 5,
+        "bytes_per_token": BPT_C4K,
+        "sequence_mixer_blocks": sm,
+        "mlp_blocks": mlp,
+    }
+    steps_c4k_conv = int(round(target_bytes / (n_gpus * 8 * 3 * 4096 * BPT_C4K)))
+    write_yaml(
+        OUT_DIR / "lt_400M_compact4k_conv_s1.yml",
+        *build_h100_config(
+            name="lt_400M_compact4k_conv_s1",
+            comment=(
+                "Winner #1 (Best BPC + Tiny Vocab): Compact-4k Pure Causal Conv1D k=5, s=1 (393.80M total: 2.10M emb + 5.78M conv + 385.92M 23L backbone).\n"
+                f"8x H100: mbs=8 x ga=3 x 4096 pcs = 786,432 pcs/step (2.62 MB/step) x {steps_c4k_conv} steps = 46.2 GB UTF-8."
+            ),
+            model_cfg=m_c4k_conv,
+            tokenizer_name="tokenizers/compact4k",
+            train_data_prefix=f"{data_root}/fineweb_edu_compact4k_train",
+            val_data_prefix=f"{data_root}/fineweb_edu_compact4k_val",
+            seq_len=4096,
+            micro_batch_size=8,
+            grad_accum=3,
+            num_steps=steps_c4k_conv,
+            warmup_steps=500,
+            decay_steps=max(1000, steps_c4k_conv // 5),
+        ),
+    )
+
+    # --- 3b) Optional Arm #1b: Compact-4k + LocalAttn W=4 (s=1, 398.7M params, 23L) ---
+    m_c4k_w4 = dict(m_c4k_conv, block_type="attn", local_n_heads=8, local_window_size=4)
+    write_yaml(
+        OUT_DIR / "lt_400M_compact4k_w4_s1.yml",
+        *build_h100_config(
+            name="lt_400M_compact4k_w4_s1",
+            comment=(
+                "Winner #1b (Local-Attn Alternative): Compact-4k Block-Local Causal Attention W=4, s=1 (398.71M total: 2.10M emb + 10.69M local-attn + 385.92M 23L backbone).\n"
+                f"8x H100: mbs=8 x ga=3 x 4096 pcs = 786,432 pcs/step (2.62 MB/step) x {steps_c4k_conv} steps = 46.2 GB UTF-8."
+            ),
+            model_cfg=m_c4k_w4,
+            tokenizer_name="tokenizers/compact4k",
+            train_data_prefix=f"{data_root}/fineweb_edu_compact4k_train",
+            val_data_prefix=f"{data_root}/fineweb_edu_compact4k_val",
+            seq_len=4096,
+            micro_batch_size=8,
+            grad_accum=3,
+            num_steps=steps_c4k_conv,
+            warmup_steps=500,
+            decay_steps=max(1000, steps_c4k_conv // 5),
+        ),
+    )
+
+    # --- 4) Winner #2: Compact-4k + Stride-2 Hybrid U-Net (395.0M params, 22L, 6.65 B/latent!) ---
+    # 8 GPUs * mbs=6 * ga=2 * 8192 pcs (=4096 latents!) = 786,432 pcs/step = 2.616 MB/step
+    sm, mlp = make_backbone_blocks(22)
+    m_c4k_s2 = {
+        "model_type": "learned_tokenizer",
+        "vocab_size": 4096,
+        "d_local": 512,
+        "hidden_size": 1024,
+        "num_layers": 22,
+        "max_position_embeddings": 4096,
+        "normalization_function": "rmsnorm",
+        "layer_norm_epsilon": 1.0e-5,
+        "position_embedding_type": "rope",
+        "rope_dim": 64,
+        "initializer_range": 0.02,
+        "init_method": "normal",
+        "tie_word_embeddings": True,
+        "bos_token_id": 4095,
+        "eos_token_id": 4095,
+        "pad_token_id": 4095,
+        "strides": [2],
+        "stage_kernels": [4],
+        "block_type": "hybrid",
+        "enc_pre_layers": 2,
+        "stage_post_layers": 1,
+        "dec_post_layers": 2,
+        "res_kernel_size": 5,
+        "local_n_heads": 8,
+        "local_window_size": 16,
+        "use_conv_stride": True,
+        "direct_input_concat": True,
+        "use_unet_skips": True,
+        "bytes_per_token": BPT_C4K,
+        "sequence_mixer_blocks": sm,
+        "mlp_blocks": mlp,
+    }
+    steps_c4k_s2 = int(round(target_bytes / (n_gpus * 6 * 2 * 8192 * BPT_C4K)))
+    write_yaml(
+        OUT_DIR / "lt_400M_compact4k_s2_hybrid.yml",
+        *build_h100_config(
+            name="lt_400M_compact4k_s2_hybrid",
+            comment=(
+                "Winner #2 (Context Compression + Highest Throughput): Compact-4k Stride-2 Hybrid U-Net (394.99M total: 2.10M emb + 23.75M tok/detok + 369.14M 22L backbone).\n"
+                "~6.65 bytes/latent (1.44x context compression above GPT-2 BPE)! 8192 pcs -> 4096 backbone latents (~27.3 KB/seq).\n"
+                f"8x H100: mbs=6 x ga=2 x 8192 pcs = 786,432 pcs/step (2.62 MB/step) x {steps_c4k_s2} steps = 46.2 GB UTF-8."
+            ),
+            model_cfg=m_c4k_s2,
+            tokenizer_name="tokenizers/compact4k",
+            train_data_prefix=f"{data_root}/fineweb_edu_compact4k_train",
+            val_data_prefix=f"{data_root}/fineweb_edu_compact4k_val",
+            seq_len=8192,
+            micro_batch_size=6,
+            grad_accum=2,
+            num_steps=steps_c4k_s2,
+            warmup_steps=500,
+            decay_steps=max(1000, steps_c4k_s2 // 5),
+        ),
+    )
+
+    # --- 5) Winner #3: Pure UTF-8 Byte 2-Stage Hybrid U-Net s=(2,2) (398.2M params, 21L, V=256) ---
+    # 8 GPUs * mbs=4 * ga=4 * 16384 bytes (=4096 latents!) = 2,097,152 bytes/step = 2.10 MB/step
+    sm, mlp = make_backbone_blocks(21)
+    m_byte_s4 = {
+        "model_type": "learned_tokenizer",
+        "vocab_size": 256,
+        "d_local": 512,
+        "hidden_size": 1024,
+        "num_layers": 21,
+        "max_position_embeddings": 4096,
+        "normalization_function": "rmsnorm",
+        "layer_norm_epsilon": 1.0e-5,
+        "position_embedding_type": "rope",
+        "rope_dim": 64,
+        "initializer_range": 0.02,
+        "init_method": "normal",
+        "tie_word_embeddings": True,
+        "bos_token_id": 0,
+        "eos_token_id": 0,
+        "pad_token_id": 0,
+        "strides": [2, 2],
+        "stage_kernels": [4, 4],
+        "block_type": "hybrid",
+        "enc_pre_layers": 2,
+        "stage_post_layers": 1,
+        "dec_post_layers": 4,
+        "res_kernel_size": 5,
+        "local_n_heads": 8,
+        "local_window_size": 16,
+        "use_conv_stride": True,
+        "direct_input_concat": True,
+        "use_unet_skips": True,
+        "bytes_per_token": BPT_BYTES,
+        "sequence_mixer_blocks": sm,
+        "mlp_blocks": mlp,
+    }
+    steps_byte_s4 = int(round(target_bytes / (n_gpus * 4 * 4 * 16384 * BPT_BYTES)))
+    write_yaml(
+        OUT_DIR / "lt_400M_byte_s4_hybrid_unet.yml",
+        *build_h100_config(
+            name="lt_400M_byte_s4_hybrid_unet",
+            comment=(
+                "Winner #3 (Tokenizer-Free Universal UTF-8 / Multimodal): Pure Byte 2-Stage Hybrid s=(2,2) U-Net (398.22M total: 0.13M emb + 45.72M U-Net + 352.36M 21L backbone).\n"
+                "16,384 raw bytes -> 4096 backbone latents (4.00 B/latent, identical 352M backbone to GPT-2 BPE!).\n"
+                f"8x H100: mbs=4 x ga=4 x 16384 bytes = 2.10 MB/step x {steps_byte_s4} steps = 46.2 GB UTF-8."
+            ),
+            model_cfg=m_byte_s4,
+            tokenizer_name="tokenizers/utf8_bytes",
+            train_data_prefix=f"{data_root}/fineweb_edu_bytes_train",
+            val_data_prefix=f"{data_root}/fineweb_edu_bytes_val",
+            seq_len=16384,
+            micro_batch_size=4,
+            grad_accum=4,
+            num_steps=steps_byte_s4,
+            warmup_steps=500,
+            decay_steps=max(1000, steps_byte_s4 // 5),
+        ),
+    )
+
+    # --- 6) Local 4090 Smoke-Test Config (10 steps, FlatMemmapDataset, NO W&B, fast verify) ---
+    sm6, mlp6 = make_backbone_blocks(6, hidden_size=512, intermediate_size=1536, num_heads=8)
+    smoke_cfg = {
+        "datasets": [
+            {
+                "class_name": "FlatMemmapDataset",
+                "data_name": "FineWebFlat",
+                "data_sampling_ratio": 1,
+                "class_args": {
+                    "train_data_path": "/home/nima/__work/LLM/LM-experiments/projects/learned-conv-tokenizer/data/fineweb_edu/train_compact4k.bin",
+                    "val_data_path": "/home/nima/__work/LLM/LM-experiments/projects/learned-conv-tokenizer/data/fineweb_edu/val_compact4k.bin",
+                    "dtype": "uint16",
+                    "sequence_length": 512,
+                    "eval_steps": 2,
+                    "num_workers": 2,
+                },
+            }
+        ],
+        "tokenizer_args": {
+            "tokenizer_name": "/home/nima/__work/LLM/dolomite-engine/tokenizers/compact4k",
+        },
+        "model_args": {
+            "model_class": "AutoModelForCausalLM",
+            "pretrained_config": {
+                "model_type": "learned_tokenizer",
+                "vocab_size": 4096,
+                "d_local": 256,
+                "hidden_size": 512,
+                "num_layers": 6,
+                "max_position_embeddings": 512,
+                "normalization_function": "rmsnorm",
+                "layer_norm_epsilon": 1.0e-5,
+                "position_embedding_type": "rope",
+                "rope_dim": 64,
+                "initializer_range": 0.02,
+                "init_method": "normal",
+                "tie_word_embeddings": True,
+                "bos_token_id": 4095,
+                "eos_token_id": 4095,
+                "pad_token_id": 4095,
+                "strides": [1],
+                "block_type": "conv",
+                "enc_pre_layers": 2,
+                "dec_post_layers": 1,
+                "res_kernel_size": 5,
+                "bytes_per_token": BPT_C4K,
+                "sequence_mixer_blocks": sm6,
+                "mlp_blocks": mlp6,
+            },
+        },
+        "tuning_args": {"tuning_method": "pretraining"},
+        "save_args": {
+            "save_path": "/tmp/dolomite_smoke_c4k_conv_s1",
+            "save_interval": 100,
+            "max_to_keep": 1,
+            "token_milestones_b": [],
+        },
+        "logging_args": {"log_interval": 2},
+        "training_parameters": {
+            "num_training_steps": 12,
+            "eval_interval": 6,
+            "eval_during_training": True,
+            "micro_batch_size": 8,
+            "gradient_accumulation_steps": 2,
+            "gradient_clipping": 1.0,
+        },
+        "optimizer_args": {
+            "class_name": "TorchAdamW",
+            "class_args": {"lr": 1.0e-3, "weight_decay": 0.1, "betas": [0.9, 0.95], "eps": 1.0e-8},
+        },
+        "lr_scheduler_args": {
+            "lr_decay_style": "cosine",
+            "lr_decay_factor": 0.1,
+            "num_warmup_steps": 2,
+            "num_constant_steps": 0,
+            "num_decay_steps": 10,
+        },
+        "mixed_precision_args": {"dtype": "bf16"},
+        "distributed_args": {
+            "fsdp_algorithm": 2,
+            "gradient_checkpointing_method": "block",
+            "torch_compile": True,
+            "stage": 0,
+        },
+    }
+    write_yaml(
+        OUT_DIR / "smoke_4090_compact4k_conv_s1.yml",
+        "12-step local RTX 4090 smoke test of lm_engine.pretrain + learned_tokenizer (Compact-4k Pure-Conv s=1).",
+        smoke_cfg,
+    )
+
+    # Also a 12-step local smoke test for Pure UTF-8 Byte Hybrid s=(2,2) U-Net!
+    smoke_byte = yaml.safe_load(yaml.safe_dump(smoke_cfg))
+    smoke_byte["datasets"][0]["class_args"].update(
+        {
+            "train_data_path": "/home/nima/__work/LLM/LM-experiments/projects/learned-conv-tokenizer/data/fineweb_edu/train_bytes.bin",
+            "val_data_path": "/home/nima/__work/LLM/LM-experiments/projects/learned-conv-tokenizer/data/fineweb_edu/val_bytes.bin",
+            "dtype": "uint8",
+            "sequence_length": 1024,
+        }
+    )
+    smoke_byte["tokenizer_args"]["tokenizer_name"] = "/home/nima/__work/LLM/dolomite-engine/tokenizers/utf8_bytes"
+    smoke_byte["model_args"]["pretrained_config"].update(
+        {
+            "vocab_size": 256,
+            "bos_token_id": 0,
+            "eos_token_id": 0,
+            "pad_token_id": 0,
+            "strides": [2, 2],
+            "stage_kernels": [4, 4],
+            "block_type": "hybrid",
+            "enc_pre_layers": 2,
+            "stage_post_layers": 1,
+            "dec_post_layers": 4,
+            "local_n_heads": 4,
+            "local_window_size": 16,
+            "bytes_per_token": 1.0,
+        }
+    )
+    smoke_byte["save_args"]["save_path"] = "/tmp/dolomite_smoke_byte_s4_hybrid"
+    write_yaml(
+        OUT_DIR / "smoke_4090_byte_s4_hybrid.yml",
+        "12-step local RTX 4090 smoke test of lm_engine.pretrain + learned_tokenizer (Pure Byte 2-Stage Hybrid s=4 U-Net).",
+        smoke_byte,
+    )
+
+
+if __name__ == "__main__":
+    main()

@@ -166,6 +166,7 @@ class CommonConfig(PretrainedConfig):
         energy_descent_loss_coef: float = 0.0,
         energy_action_loss_coef: float = 0.0,
         shared_backbone: bool = False,
+        bytes_per_token: float | None = None,
         **kwargs,
     ) -> CommonConfig:
         self.vocab_size = vocab_size
@@ -211,6 +212,7 @@ class CommonConfig(PretrainedConfig):
         self.energy_descent_loss_coef = energy_descent_loss_coef
         self.energy_action_loss_coef = energy_action_loss_coef
         self.shared_backbone = shared_backbone
+        self.bytes_per_token = bytes_per_token
 
         if layer_iterations is not None:
             self.layer_iterations = layer_iterations

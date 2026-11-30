@@ -21,6 +21,9 @@ from .models import (
     EnergyConfig,
     EnergyForCausalLM,
     EnergyModel,
+    LearnedTokenizerConfig,
+    LearnedTokenizerForCausalLM,
+    LearnedTokenizerModel,
     RegisterEnergyConfig,
     RegisterEnergyForCausalLM,
     RegisterEnergyModel,
@@ -34,6 +37,7 @@ _CUSTOM_MODEL_REGISTRY = [
     (LadderResidualConfig, LadderResidualModel, LadderResidualForCausalLM),
     (PaLMConfig, PaLMModel, PaLMForCausalLM),
     (EnergyConfig, EnergyModel, EnergyForCausalLM),
+    (LearnedTokenizerConfig, LearnedTokenizerModel, LearnedTokenizerForCausalLM),
     (RegisterEnergyConfig, RegisterEnergyModel, RegisterEnergyForCausalLM),
 ]
 _CUSTOM_MODEL_TYPES = []

@@ -1,0 +1,154 @@
+"""Strict causality, HF registration, backward pass, and generation tests for LearnedTokenizerForCausalLM."""
+
+from __future__ import annotations
+
+import torch
+import torch.nn.functional as F
+from transformers import AutoConfig, AutoModelForCausalLM
+
+from lm_engine.hf_models import register_model_classes
+
+
+def _make_config(
+    vocab_size: int,
+    d_local: int,
+    hidden_size: int,
+    num_layers: int,
+    strides: list[int],
+    block_type: str,
+    local_window_size: int = 4,
+    dec_post_layers: int = 2,
+) -> dict:
+    return dict(
+        model_type="learned_tokenizer",
+        vocab_size=vocab_size,
+        d_local=d_local,
+        hidden_size=hidden_size,
+        num_layers=num_layers,
+        max_position_embeddings=64,
+        normalization_function="rmsnorm",
+        position_embedding_type="rope",
+        rope_dim=hidden_size // 4,
+        tie_word_embeddings=True,
+        bos_token_id=0,
+        eos_token_id=0,
+        pad_token_id=0,
+        strides=strides,
+        block_type=block_type,
+        enc_pre_layers=2,
+        stage_post_layers=1,
+        dec_post_layers=dec_post_layers,
+        res_kernel_size=5,
+        local_n_heads=4,
+        local_window_size=local_window_size,
+        use_conv_stride=True,
+        direct_input_concat=True,
+        use_unet_skips=True,
+        sequence_mixer_blocks=[
+            {
+                "sequence_mixer_type": "softmax_attention",
+                "num_attention_heads": 4,
+                "num_key_value_heads": 4,
+                "add_bias": False,
+            }
+            for _ in range(num_layers)
+        ],
+        mlp_blocks=[
+            {
+                "mlp_type": "MLP",
+                "activation_function": "swiglu",
+                "intermediate_size": hidden_size * 2,
+                "add_bias": False,
+            }
+            for _ in range(num_layers)
+        ],
+    )
+
+
+def verify_exact_causality(name: str, cfg_dict: dict, seq_len: int = 24) -> None:
+    torch.manual_seed(0)
+    cfg = AutoConfig.for_model(**cfg_dict)
+    model = AutoModelForCausalLM.from_config(cfg).eval().double()
+
+    # 1) Exact Jacobian test w.r.t. input embeddings:
+    # In HF convention, logits[:, t] predicts x_{t+1}, so it must have ZERO gradient w.r.t. x_{t'} for ALL t' > t!
+    x_emb = torch.randn(1, seq_len, cfg.d_local, dtype=torch.float64, requires_grad=True)
+    hidden = model.transformer.forward_from_embeddings(x_emb)
+    logits = model.get_lm_logits(hidden)
+    assert logits.shape == (1, seq_len, cfg.vocab_size), f"Bad logits shape: {logits.shape}"
+
+    max_future_grad = 0.0
+    # Check every single position t in [0 .. seq_len - 2]
+    for t in range(seq_len - 1):
+        if x_emb.grad is not None:
+            x_emb.grad.zero_()
+        # Random projection of logits[:, t] so no accidental cancellation
+        proj = torch.randn_like(logits[:, t, :])
+        loss = (logits[:, t, :] * proj).sum()
+        loss.backward(retain_graph=(t < seq_len - 2))
+        future_g = x_emb.grad[:, t + 1 :, :].abs().max().item()
+        max_future_grad = max(max_future_grad, future_g)
+
+    assert max_future_grad == 0.0, f"[{name}] FUTURE LEAKAGE DETECTED! max_future_grad={max_future_grad}"
+
+    # 2) Exact perturbation invariance test on discrete input_ids:
+    # Perturbing tokens[k:] must produce IDENTICAL logits[:, :k]
+    model_f32 = AutoModelForCausalLM.from_config(cfg).eval()
+    ids_a = torch.randint(0, cfg.vocab_size, (2, seq_len))
+    ids_b = ids_a.clone()
+    cut = seq_len // 2 + 1  # non-multiple of stride on purpose!
+    ids_b[:, cut:] = (ids_b[:, cut:] + 7) % cfg.vocab_size
+
+    with torch.no_grad():
+        out_a = model_f32(input_ids=ids_a).logits
+        out_b = model_f32(input_ids=ids_b).logits
+        diff_prefix = (out_a[:, :cut, :] - out_b[:, :cut, :]).abs().max().item()
+    assert diff_prefix < 1e-5, f"[{name}] Perturbation leakage! diff_prefix={diff_prefix}"
+
+    # 3) Training loss + backward pass test (exact ModelWrapperForPretraining convention)
+    model_f32.train()
+    tokens = torch.randint(0, cfg.vocab_size, (2, seq_len + 1))
+    out = model_f32(input_ids=tokens[:, :-1], return_dict=True)
+    loss = F.cross_entropy(out.logits.reshape(-1, cfg.vocab_size), tokens[:, 1:].reshape(-1))
+    loss.backward()
+    grad_ok = all(p.grad is not None and torch.isfinite(p.grad).all() for p in model_f32.parameters() if p.requires_grad)
+    assert grad_ok, f"[{name}] Missing or non-finite gradients!"
+
+    # 4) Generation test on odd prefix length (non-multiple of stride and window)
+    model_f32.eval()
+    prompt = torch.randint(0, cfg.vocab_size, (1, 7))
+    gen = model_f32.generate(prompt, max_new_tokens=5, temperature=0.0)
+    assert gen.shape == (1, 12), f"[{name}] Bad generate shape: {gen.shape}"
+
+    print(
+        f"PASS {name:32s} | max_future_grad={max_future_grad:.1e} | "
+        f"prefix_diff={diff_prefix:.1e} | loss={loss.item():.4f} | gen={tuple(gen.shape)}"
+    )
+
+
+def main() -> None:
+    register_model_classes()
+
+    cases = [
+        ("compact4k_conv_s1", _make_config(4096, 32, 64, 2, strides=[1], block_type="conv", dec_post_layers=1)),
+        (
+            "compact4k_local_attn_w4_s1",
+            _make_config(4096, 32, 64, 2, strides=[1], block_type="attn", local_window_size=4, dec_post_layers=1),
+        ),
+        (
+            "compact4k_hybrid_s2",
+            _make_config(4096, 32, 64, 2, strides=[2], block_type="hybrid", local_window_size=4, dec_post_layers=2),
+        ),
+        (
+            "pure_byte_hybrid_s4_unet",
+            _make_config(256, 32, 64, 2, strides=[2, 2], block_type="hybrid", local_window_size=4, dec_post_layers=4),
+        ),
+    ]
+    for name, cfg_dict in cases:
+        verify_exact_causality(name, cfg_dict, seq_len=24)
+
+    print("ALL LEARNED_TOKENIZER CAUSALITY, BACKWARD, AND GENERATION TESTS PASSED!")
+
+
+if __name__ == "__main__":
+    main()
