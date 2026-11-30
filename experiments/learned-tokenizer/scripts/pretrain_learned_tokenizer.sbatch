@@ -13,32 +13,13 @@
 #SBATCH --output=/u/ndehmamy/slurm_logs/%x_%j.out
 #SBATCH --error=/u/ndehmamy/slurm_logs/%x_%j.err
 #
-# BlueVela SLURM launch script for Learned-Tokenizer 400M FineWeb-Edu runs (1-32x H100/H200).
-#
-# IMPORTANT: Ensure /u/ndehmamy/slurm_logs exists before submitting (`mkdir -p "$HOME/slurm_logs"`),
-# or use the convenience wrapper `scripts/slurm/submit_learned_tokenizer.sh`.
-#
-# Examples:
-#   # 8x GPU single node on gpu-mid (default, preemption-safe via --requeue + load_args):
-#   sbatch --job-name=lt-c4k-conv scripts/slurm/pretrain_learned_tokenizer.sbatch \
-#       configs/learned_tokenizer/lt_400M_compact4k_conv_s1.yml
-#
-#   # 8x GPU on gpu-high (non-preemptable):
-#   sbatch --partition=gpu-high --qos=slurm_grp_ebm_high_1n --job-name=lt-c4k-conv \
-#       scripts/slurm/pretrain_learned_tokenizer.sbatch configs/learned_tokenizer/lt_400M_compact4k_conv_s1.yml
-#
-#   # 1x GPU quick test (explicit --gres, --cpus-per-task, --mem):
-#   sbatch --gres=gpu:1 --cpus-per-task=16 --mem=64G --time=02:00:00 --job-name=lt-1gpu \
-#       scripts/slurm/pretrain_learned_tokenizer.sbatch configs/learned_tokenizer/lt_400M_compact4k_conv_s1.yml
-#
-#   # 32x GPU (4 nodes x 8 GPUs):
-#   sbatch --nodes=4 --gres=gpu:8 --job-name=lt-32gpu \
-#       scripts/slurm/pretrain_learned_tokenizer.sbatch configs/learned_tokenizer/lt_400M_compact4k_conv_s1.yml
+# BlueVela SLURM launch script for Learned-Tokenizer 400M runs (1-32x H100/H200).
+# Preferred entry point: experiments/learned-tokenizer/scripts/submit_learned_tokenizer.sh
 
 set -euo pipefail
 unset TMPDIR TEMP TMP
 
-CONFIG=${1:?Usage: sbatch scripts/slurm/pretrain_learned_tokenizer.sbatch <config.yml>}
+CONFIG=${1:?Usage: sbatch experiments/learned-tokenizer/scripts/pretrain_learned_tokenizer.sbatch <config.yml>}
 
 # Locate repo root safely (SLURM copies the script to /var/spool/slurmd, so never use $0)
 REPO="${REPO_ROOT:-${SLURM_SUBMIT_DIR:-/proj/dmfexp/nima/Code/dolomite-engine}}"
@@ -83,7 +64,7 @@ GPUS_PER_NODE=$(nvidia-smi -L | wc -l)
 MASTER_ADDR=$(scontrol show hostnames "${SLURM_JOB_NODELIST}" | head -n 1)
 MASTER_PORT=$((25000 + (${SLURM_JOB_ID:-1000} % 10000)))
 
-# Multi-node InfiniBand HCA hygiene: restrict to majority-SM-lid compute rails (excludes storage HCAs)
+# Multi-node InfiniBand HCA hygiene: restrict to majority-SM-lid compute rails
 if [[ "$NNODES" -gt 1 ]]; then
     if [[ "${FORCE_TCP:-0}" = "1" ]] || [[ "${ALLOW_IB:-1}" = "0" ]]; then
         echo "  NCCL: TCP fallback requested (FORCE_TCP=1 / ALLOW_IB=0)."
