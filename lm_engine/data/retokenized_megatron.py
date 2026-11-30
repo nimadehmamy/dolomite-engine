@@ -149,16 +149,18 @@ def _build_retokenize_lut(
 
 
 class RetokenizedMegatronDataset(Dataset):
-    """Zero-disk-overhead dataset reading existing Megatron .bin/.idx shards and retokenizing
+    """Zero-disk-overhead dataset reading existing Megatron .bin/.idx shard(s) and retokenizing
     on-the-fly in DataLoader worker RAM to raw UTF-8 bytes, Compact-4k pieces, or another HF tokenizer.
 
-    Uses deterministic disjoint document splits (e.g. 99% train, 0.5% val, 0.5% test) over
-    existing cluster shards so 0 extra bytes of disk storage are required.
+    Accepts either a single `data_prefix` string OR a Megatron-style weighted list
+    `[w0, prefix0, w1, prefix1, ...]` (e.g. 0.35 nemotron_0 + 0.35 nemotron_1 + 0.15 megamath + 0.15 finemath).
+    Uses deterministic disjoint document splits (e.g. 99% train, 0.5% val, 0.5% test) per shard
+    so 0 extra bytes of disk storage are required.
     """
 
     def __init__(
         self,
-        data_prefix: str,
+        data_prefix: str | list,
         source_tokenizer_name: str,
         target_mode: str,
         sequence_length: int,
@@ -170,7 +172,6 @@ class RetokenizedMegatronDataset(Dataset):
         sequential: bool = False,
     ) -> None:
         super().__init__()
-        self.data_prefix = data_prefix
         self.source_tokenizer_name = source_tokenizer_name
         self.target_mode = target_mode
         self.sequence_length = int(sequence_length)
@@ -181,14 +182,35 @@ class RetokenizedMegatronDataset(Dataset):
         self.sequential = bool(sequential)
         self._chunk = self.sequence_length + 1
 
-        # Open existing read-only Megatron indexed dataset
-        self._ds = MMapIndexedDataset(data_prefix)
-        n_docs = len(self._ds)
-        lo = int(round(split_range[0] * n_docs))
-        hi = max(lo + 1, int(round(split_range[1] * n_docs)))
-        self._doc_lo = lo
-        self._doc_hi = min(hi, n_docs)
-        self._n_split_docs = max(1, self._doc_hi - self._doc_lo)
+        # Parse single prefix or Megatron-style [w0, p0, w1, p1, ...] weighted blend
+        if isinstance(data_prefix, str):
+            weights = [1.0]
+            prefixes = [data_prefix]
+        elif isinstance(data_prefix, list) and len(data_prefix) == 1:
+            weights = [1.0]
+            prefixes = [str(data_prefix[0])]
+        elif isinstance(data_prefix, list) and len(data_prefix) >= 2 and len(data_prefix) % 2 == 0:
+            weights = [float(data_prefix[i]) for i in range(0, len(data_prefix), 2)]
+            prefixes = [str(data_prefix[i + 1]) for i in range(0, len(data_prefix), 2)]
+        else:
+            raise ValueError(f"Invalid data_prefix format: {data_prefix}")
+
+        w_sum = sum(weights)
+        self._shard_cdf = np.cumsum([w / w_sum for w in weights], dtype=np.float64)
+        self._shard_cdf[-1] = 1.0
+        self._prefixes = prefixes
+
+        # Open existing read-only Megatron indexed dataset(s)
+        self._datasets = [MMapIndexedDataset(p) for p in prefixes]
+        self._doc_ranges: list[tuple[int, int]] = []
+        for ds in self._datasets:
+            n_docs = len(ds)
+            lo = int(round(split_range[0] * n_docs))
+            hi = min(n_docs, max(lo + 1, int(round(split_range[1] * n_docs))))
+            self._doc_ranges.append((lo, max(1, hi - lo)))
+        self._n_split_docs = sum(n for _, n in self._doc_ranges)
+        # Keep legacy single-shard attribute for convenience
+        self._ds = self._datasets[0]
 
         # Lazy per-worker init for LUT / HF tokenizers (keeps fork memory tiny & safe)
         self._lut: list[list[int]] | None = None
@@ -233,24 +255,31 @@ class RetokenizedMegatronDataset(Dataset):
     def __getitem__(self, idx: int) -> dict[str, torch.Tensor]:
         self._ensure_init()
         if self.sequential:
-            doc_offset = idx % self._n_split_docs
+            shard_idx = idx % len(self._datasets)
+            doc_lo, n_docs = self._doc_ranges[shard_idx]
+            doc_offset = (idx // len(self._datasets)) % n_docs
             start_seed = idx
         else:
             z = (int(idx) + self.seed * 0x9E3779B97F4A7C15) & 0xFFFFFFFFFFFFFFFF
             z = ((z ^ (z >> 30)) * 0xBF58476D1CE4E5B9) & 0xFFFFFFFFFFFFFFFF
             z = ((z ^ (z >> 27)) * 0x94D049BB133111EB) & 0xFFFFFFFFFFFFFFFF
             z = z ^ (z >> 31)
-            doc_offset = int(z % self._n_split_docs)
-            start_seed = int(z >> 16)
+            u = ((z & 0xFFFFFFFF) / 4294967296.0)
+            shard_idx = int(np.searchsorted(self._shard_cdf, u, side="right"))
+            shard_idx = min(shard_idx, len(self._datasets) - 1)
+            doc_lo, n_docs = self._doc_ranges[shard_idx]
+            doc_offset = int((z >> 16) % n_docs)
+            start_seed = int(z >> 32)
 
+        ds = self._datasets[shard_idx]
         buf: list[int] = []
         cur = doc_offset
         needed = self._chunk
-        # Pull consecutive documents until we have at least sequence_length + 1 target tokens
+        # Pull consecutive documents from the chosen shard until we have sequence_length + 1 tokens
         while len(buf) < needed:
-            doc = self._ds[self._doc_lo + cur]
+            doc = ds[doc_lo + cur]
             buf.extend(self._encode_doc(doc))
-            cur = (cur + 1) % self._n_split_docs
+            cur = (cur + 1) % n_docs
 
         # Optional deterministic offset into the first document so long docs aren't biased toward starts
         excess = len(buf) - needed
