@@ -143,6 +143,15 @@ def main() -> None:
             "pure_byte_hybrid_s4_unet",
             _make_config(256, 32, 64, 2, strides=[2, 2], block_type="hybrid", local_window_size=4, dec_post_layers=4),
         ),
+        (
+            "compact4k_s4_fsq16k_pyramid",
+            {
+                **_make_config(4096, 32, 64, 2, strides=[2, 2], block_type="hybrid", local_window_size=4, dec_post_layers=2),
+                "fsq_levels": [8, 8, 8, 8, 4],
+                "fsq_alpha": 0.05,
+                "direct_input_concat": False,
+            },
+        ),
     ]
     for name, cfg_dict in cases:
         verify_exact_causality(name, cfg_dict, seq_len=24)

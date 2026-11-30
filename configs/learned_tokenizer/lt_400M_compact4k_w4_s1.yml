@@ -1,12 +1,20 @@
 # Winner #1b (Local-Attn Alternative): Compact-4k Block-Local Causal Attention W=4, s=1 (398.71M total: 2.10M emb + 10.69M local-attn + 385.92M 23L backbone).
-# ZERO-DISK on-the-fly lossless LUT retokenization from existing BlueVela shard web-nemotron-cc-hq-p2_0.
-# 8x GPU: mbs=8 x ga=3 x 4096 pcs = 786,432 pcs/step (2.62 MB/step) x 17663 steps = 46.2 GB UTF-8.
+# ZERO-DISK on-the-fly lossless LUT retokenization from BlueVela 4-shard cmix Nemotron-CC + Math blend.
+# 8x GPU: mbs=8 x ga=3 x 4096 pcs = 786,432 pcs/step (2.62 MB/step) x 58111 steps = 152.0 GB UTF-8 (~32.0B cl100k-eq).
 datasets:
 - class_name: RetokenizedMegatronDataset
   data_name: Retok_compact4k
   data_sampling_ratio: 1
   class_args:
-    data_prefix: /proj/dmfexp/datasets-shared/granite-4-cmix-FULL/web-nemotron-cc-hq-p2_0
+    data_prefix:
+    - 0.35
+    - /proj/dmfexp/datasets-shared/granite-4-cmix-FULL/web-nemotron-cc-hq-p2_0
+    - 0.35
+    - /proj/dmfexp/datasets-shared/granite-4-cmix-FULL/web-nemotron-cc-hq-p2_1
+    - 0.15
+    - /proj/dmfexp/datasets-shared/granite-4-cmix-FULL/megamath-web-pro_0
+    - 0.15
+    - /proj/dmfexp/datasets-shared/granite-4-cmix-FULL/finemath-3plus-rewritten_0
     source_tokenizer_name: /proj/dmfexp/datasets-shared/granite-4-cmix-FULL/tokenizers/granite-4.0-tiktoken
     target_mode: compact4k
     split: 99,0.5,0.5
@@ -233,24 +241,26 @@ model_args:
 tuning_args:
   tuning_method: pretraining
 save_args:
-  save_path: /proj/dmfexp/nima/checkpoints/learned_tokenizer/lt_400M_compact4k_w4_s1
+  save_path: /proj/dmfexp/nima/checkpoints/learned_tokenizer_32B/lt_400M_compact4k_w4_s1
   save_interval: 500
   max_to_keep: 2
   token_milestones_b:
-  - 2
-  - 5
-  - 10
+  - 5.71
+  - 11.42
+  - 22.84
+  - 34.26
+  - 45.65
 load_args:
-  load_path: /proj/dmfexp/nima/checkpoints/learned_tokenizer/lt_400M_compact4k_w4_s1
+  load_path: /proj/dmfexp/nima/checkpoints/learned_tokenizer_32B/lt_400M_compact4k_w4_s1
 logging_args:
   log_interval: 10
   experiments_tracker_name: wandb
   wandb_args:
-    project: learned-tokenizer-400m-nemotron
+    project: learned-tokenizer-400m-32B
     name: lt_400M_compact4k_w4_s1
 training_parameters:
-  num_training_steps: 17663
-  eval_interval: 500
+  num_training_steps: 58111
+  eval_interval: 2000
   eval_during_training: true
   micro_batch_size: 8
   gradient_accumulation_steps: 3
@@ -267,9 +277,9 @@ optimizer_args:
 lr_scheduler_args:
   lr_decay_style: cosine
   lr_decay_factor: 0.1
-  num_warmup_steps: 500
-  num_constant_steps: 13631
-  num_decay_steps: 3532
+  num_warmup_steps: 2000
+  num_constant_steps: 50300
+  num_decay_steps: 5811
 mixed_precision_args:
   dtype: bf16
 distributed_args:

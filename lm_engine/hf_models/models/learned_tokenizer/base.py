@@ -128,6 +128,8 @@ class LearnedTokenizerModel(LearnedTokenizerPreTrainedModel, BaseModelMixin):
                         max_seq_len=cur_len,
                         std=self.initializer_range,
                         res_std=local_res_std,
+                        fsq_levels=config.fsq_levels,
+                        fsq_alpha=config.fsq_alpha,
                     )
                 )
 

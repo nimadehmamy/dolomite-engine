@@ -7,7 +7,7 @@
 #SBATCH --gres=gpu:8
 #SBATCH --cpus-per-task=64
 #SBATCH --mem=400G
-#SBATCH --time=24:00:00
+#SBATCH --time=48:00:00
 #SBATCH --requeue
 #SBATCH --open-mode=append
 #SBATCH --output=/u/ndehmamy/slurm_logs/%x_%j.out

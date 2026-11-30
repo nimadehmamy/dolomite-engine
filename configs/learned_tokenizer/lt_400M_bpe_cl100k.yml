@@ -1,16 +1,22 @@
-# Baseline #0b: Standard Dense cl100k/Granite 100k BPE (404.79M total: 102.76M emb + 302.03M 18L backbone).
-# Native MegatronDataset directly on existing BlueVela shard web-nemotron-cc-hq-p2_0 (ZERO extra disk).
-# 8x GPU: mbs=4 x ga=4 x 4096 tok = 524,288 tok/step (2.49 MB/step) x 18562 steps = 46.2 GB UTF-8.
+# Baseline #0b (Wave 1 Anchor): Standard Dense cl100k/Granite 100k BPE (404.79M total: 102.76M emb + 302.03M 18L backbone).
+# Native MegatronDataset directly on BlueVela 4-shard cmix Nemotron-CC + Math blend (ZERO extra disk).
+# 8x GPU: mbs=4 x ga=4 x 4096 tok = 524,288 tok/step (2.49 MB/step) x 61070 steps = 152.0 GB UTF-8 (32.0B cl100k tok).
 datasets:
 - class_name: MegatronDataset
   data_name: Megatron
   data_sampling_ratio: 1
   class_args:
     eval_steps: 4
-    data_cache_path: /proj/dmfexp/nima/.cache/megatron_lt/lt_400M_bpe_cl100k
+    data_cache_path: /proj/dmfexp/nima/.cache/megatron_lt_32B/lt_400M_bpe_cl100k
     data_path:
-    - 1.0
+    - 0.35
     - /proj/dmfexp/datasets-shared/granite-4-cmix-FULL/web-nemotron-cc-hq-p2_0
+    - 0.35
+    - /proj/dmfexp/datasets-shared/granite-4-cmix-FULL/web-nemotron-cc-hq-p2_1
+    - 0.15
+    - /proj/dmfexp/datasets-shared/granite-4-cmix-FULL/megamath-web-pro_0
+    - 0.15
+    - /proj/dmfexp/datasets-shared/granite-4-cmix-FULL/finemath-3plus-rewritten_0
     split: 99,0.5,0.5
     sequence_length: 4096
 tokenizer_args:
@@ -186,24 +192,26 @@ model_args:
 tuning_args:
   tuning_method: pretraining
 save_args:
-  save_path: /proj/dmfexp/nima/checkpoints/learned_tokenizer/lt_400M_bpe_cl100k
+  save_path: /proj/dmfexp/nima/checkpoints/learned_tokenizer_32B/lt_400M_bpe_cl100k
   save_interval: 500
   max_to_keep: 2
   token_milestones_b:
-  - 2
-  - 5
-  - 10
+  - 4.0
+  - 8.0
+  - 16.0
+  - 24.0
+  - 31.97
 load_args:
-  load_path: /proj/dmfexp/nima/checkpoints/learned_tokenizer/lt_400M_bpe_cl100k
+  load_path: /proj/dmfexp/nima/checkpoints/learned_tokenizer_32B/lt_400M_bpe_cl100k
 logging_args:
   log_interval: 10
   experiments_tracker_name: wandb
   wandb_args:
-    project: learned-tokenizer-400m-nemotron
+    project: learned-tokenizer-400m-32B
     name: lt_400M_bpe_cl100k
 training_parameters:
-  num_training_steps: 18562
-  eval_interval: 500
+  num_training_steps: 61070
+  eval_interval: 2000
   eval_during_training: true
   micro_batch_size: 4
   gradient_accumulation_steps: 4
@@ -220,9 +228,9 @@ optimizer_args:
 lr_scheduler_args:
   lr_decay_style: cosine
   lr_decay_factor: 0.1
-  num_warmup_steps: 500
-  num_constant_steps: 14350
-  num_decay_steps: 3712
+  num_warmup_steps: 2000
+  num_constant_steps: 52963
+  num_decay_steps: 6107
 mixed_precision_args:
   dtype: bf16
 distributed_args:

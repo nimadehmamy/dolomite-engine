@@ -1,0 +1,145 @@
+# 12-step local RTX 4090 smoke test of lm_engine.pretrain + learned_tokenizer (Compact-4k 2-Stage FSQ-16k Pyramid s=(2,2)).
+datasets:
+- class_args:
+    dtype: uint16
+    eval_steps: 2
+    num_workers: 2
+    sequence_length: 1024
+    train_data_path: /home/nima/__work/LLM/LM-experiments/projects/learned-conv-tokenizer/data/fineweb_edu/train_compact4k.bin
+    val_data_path: /home/nima/__work/LLM/LM-experiments/projects/learned-conv-tokenizer/data/fineweb_edu/val_compact4k.bin
+  class_name: FlatMemmapDataset
+  data_name: FineWebFlat
+  data_sampling_ratio: 1
+distributed_args:
+  fsdp_algorithm: 2
+  gradient_checkpointing_method: block
+  stage: 0
+  torch_compile: true
+logging_args:
+  log_interval: 2
+lr_scheduler_args:
+  lr_decay_factor: 0.1
+  lr_decay_style: cosine
+  num_constant_steps: 0
+  num_decay_steps: 10
+  num_warmup_steps: 2
+mixed_precision_args:
+  dtype: bf16
+model_args:
+  model_class: AutoModelForCausalLM
+  pretrained_config:
+    block_type: hybrid
+    bos_token_id: 4095
+    bytes_per_token: 3.326
+    d_local: 256
+    dec_post_layers: 2
+    enc_pre_layers: 2
+    eos_token_id: 4095
+    hidden_size: 512
+    init_method: normal
+    initializer_range: 0.02
+    layer_norm_epsilon: 1.0e-05
+    max_position_embeddings: 512
+    mlp_blocks:
+    - activation_function: swiglu
+      add_bias: false
+      intermediate_size: 1536
+      mlp_type: MLP
+    - activation_function: swiglu
+      add_bias: false
+      intermediate_size: 1536
+      mlp_type: MLP
+    - activation_function: swiglu
+      add_bias: false
+      intermediate_size: 1536
+      mlp_type: MLP
+    - activation_function: swiglu
+      add_bias: false
+      intermediate_size: 1536
+      mlp_type: MLP
+    - activation_function: swiglu
+      add_bias: false
+      intermediate_size: 1536
+      mlp_type: MLP
+    - activation_function: swiglu
+      add_bias: false
+      intermediate_size: 1536
+      mlp_type: MLP
+    model_type: learned_tokenizer
+    normalization_function: rmsnorm
+    num_layers: 6
+    pad_token_id: 4095
+    position_embedding_type: rope
+    res_kernel_size: 5
+    rope_dim: 64
+    sequence_mixer_blocks:
+    - add_bias: false
+      num_attention_heads: 8
+      num_key_value_heads: 8
+      sequence_mixer_type: softmax_attention
+    - add_bias: false
+      num_attention_heads: 8
+      num_key_value_heads: 8
+      sequence_mixer_type: softmax_attention
+    - add_bias: false
+      num_attention_heads: 8
+      num_key_value_heads: 8
+      sequence_mixer_type: softmax_attention
+    - add_bias: false
+      num_attention_heads: 8
+      num_key_value_heads: 8
+      sequence_mixer_type: softmax_attention
+    - add_bias: false
+      num_attention_heads: 8
+      num_key_value_heads: 8
+      sequence_mixer_type: softmax_attention
+    - add_bias: false
+      num_attention_heads: 8
+      num_key_value_heads: 8
+      sequence_mixer_type: softmax_attention
+    strides:
+    - 2
+    - 2
+    tie_word_embeddings: true
+    vocab_size: 4096
+    stage_kernels:
+    - 4
+    - 4
+    stage_post_layers: 1
+    local_n_heads: 4
+    local_window_size: 16
+    use_conv_stride: true
+    direct_input_concat: false
+    use_unet_skips: true
+    fsq_levels:
+    - 8
+    - 8
+    - 8
+    - 8
+    - 4
+    fsq_alpha: 0.05
+optimizer_args:
+  class_args:
+    betas:
+    - 0.9
+    - 0.95
+    eps: 1.0e-08
+    lr: 0.001
+    weight_decay: 0.1
+  class_name: TorchAdamW
+save_args:
+  max_to_keep: 1
+  save_interval: 100
+  save_path: /tmp/dolomite_smoke_c4k_s4_fsq16k
+  token_milestones_b: []
+tokenizer_args:
+  tokenizer_name: /home/nima/__work/LLM/dolomite-engine/tokenizers/compact4k
+training_parameters:
+  eval_during_training: true
+  eval_interval: 6
+  gradient_accumulation_steps: 2
+  gradient_clipping: 1.0
+  micro_batch_size: 8
+  num_training_steps: 12
+tuning_args:
+  tuning_method: pretraining

@@ -10,7 +10,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-from ...modeling_utils import ParameterizedLinear
+from ...modeling_utils import ParameterizedEmbedding, ParameterizedLinear
 from ...parameter import mark_parameter_as_no_weight_decay
 
 
@@ -364,8 +364,68 @@ class LocalResidualStack(nn.Module):
         return x
 
 
+class LightFSQCodebook(nn.Module):
+    """Per-level Finite Scalar Quantization codebook (e.g. levels=(8,8,8,8,4) -> 16,384 codes).
+
+    Strictly pointwise in time (zero future leakage), FSDP-2 & torch.compile safe.
+    Produces learned discrete token embeddings `code_emb(code_id) + proj_up(q_ste)`
+    plus optional small continuous residual `continuous_alpha * x` to prevent codebook collapse.
+    """
+
+    def __init__(
+        self,
+        dim: int,
+        levels: list[int] | tuple[int, ...] = (8, 8, 8, 8, 4),
+        continuous_alpha: float = 0.05,
+        std: float = 0.02,
+    ) -> None:
+        super().__init__()
+        self.dim = dim
+        self.levels = tuple(int(v) for v in levels)
+        self.d_q = len(self.levels)
+        self.codebook_size = math.prod(self.levels)
+        self.continuous_alpha = float(continuous_alpha)
+
+        self.norm_in = LocalRMSNorm(dim)
+        self.proj_down = ParameterizedLinear(dim, self.d_q, bias=True, std=std)
+        self.proj_up = ParameterizedLinear(self.d_q, dim, bias=False, std=std)
+        self.code_emb = ParameterizedEmbedding(self.codebook_size, dim, std=std)
+        self.norm_out = LocalRMSNorm(dim)
+
+        half_w = torch.tensor([(lv - 1) / 2.0 for lv in self.levels], dtype=torch.float32)
+        offset = torch.tensor([0.5 if lv % 2 == 0 else 0.0 for lv in self.levels], dtype=torch.float32)
+        radices: list[int] = []
+        r = 1
+        for lv in self.levels:
+            radices.append(r)
+            r *= lv
+        self.register_buffer("half_w", half_w, persistent=False)
+        self.register_buffer("offset", offset, persistent=False)
+        self.register_buffer("radices", torch.tensor(radices, dtype=torch.long), persistent=False)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        u = self.proj_down(self.norm_in(x))
+        hw = self.half_w.to(device=u.device, dtype=u.dtype)
+        off = self.offset.to(device=u.device, dtype=u.dtype)
+        bounded = torch.tanh(u) * hw
+        quantized = torch.round(bounded + off) - off
+        q_ste = bounded + (quantized - bounded).detach()
+
+        with torch.no_grad():
+            digits = torch.round(quantized + hw).to(torch.long)
+            for j, lv in enumerate(self.levels):
+                digits[..., j].clamp_(0, lv - 1)
+            code_ids = (digits * self.radices.to(device=u.device)).sum(dim=-1)
+
+        tok_emb = self.proj_up(q_ste / hw.clamp(min=1.0)) + self.code_emb(code_ids)
+        if self.continuous_alpha > 0.0:
+            tok_emb = tok_emb + self.continuous_alpha * x
+        return self.norm_out(tok_emb)
+
+
 class DownsampleStage(nn.Module):
-    """Strictly causal strided downsampling with order-preserving channel-concatenation skip."""
+    """Strictly causal strided downsampling with order-preserving channel-concatenation skip
+    and optional per-level LightFSQCodebook for pyramidal discrete latent compression."""
 
     def __init__(
         self,
@@ -383,6 +443,8 @@ class DownsampleStage(nn.Module):
         max_seq_len: int = 8192,
         std: float = 0.02,
         res_std: float = 0.02,
+        fsq_levels: list[int] | tuple[int, ...] | None = None,
+        fsq_alpha: float = 0.05,
     ) -> None:
         super().__init__()
         self.stride = stride
@@ -405,13 +467,21 @@ class DownsampleStage(nn.Module):
             std=std,
             res_std=res_std,
         )
+        self.fsq = (
+            LightFSQCodebook(out_dim, levels=fsq_levels, continuous_alpha=fsq_alpha, std=std)
+            if fsq_levels is not None
+            else None
+        )
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         B, T, C = x.shape
         assert T % self.stride == 0, f"Length {T} must be divisible by stride {self.stride}"
         skip = self.concat_proj(x.reshape(B, T // self.stride, self.stride * C))
         h = self.conv(self.norm(x)) + skip if self.conv is not None else skip
-        return self.post(h)
+        h = self.post(h)
+        if self.fsq is not None:
+            h = self.fsq(h)
+        return h
 
 
 class UpsampleStage(nn.Module):

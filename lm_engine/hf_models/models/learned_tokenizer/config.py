@@ -37,6 +37,8 @@ class LearnedTokenizerConfig(CommonConfig):
         direct_input_concat: bool = True,
         use_unet_skips: bool = True,
         local_dropout: float = 0.0,
+        fsq_levels: list[int] | tuple[int, ...] | None = None,
+        fsq_alpha: float = 0.05,
         bytes_per_token: float = 1.0,
         **kwargs,
     ) -> None:
@@ -68,6 +70,8 @@ class LearnedTokenizerConfig(CommonConfig):
         self.direct_input_concat = bool(direct_input_concat)
         self.use_unet_skips = bool(use_unet_skips)
         self.local_dropout = float(local_dropout)
+        self.fsq_levels = [int(v) for v in fsq_levels] if fsq_levels is not None else None
+        self.fsq_alpha = float(fsq_alpha)
         self.bytes_per_token = float(bytes_per_token)
 
     @property

@@ -1,11 +1,13 @@
 #!/usr/bin/env python3
-"""Generate exact parameter-matched (~400M) H100 YAML configs for the Learned-Tokenizer FineWeb-Edu suite.
+"""Generate exact parameter-matched (~400M) H100 YAML configs for the Learned-Tokenizer 32B suite.
 
-Target budget (8x H100 default): ~46.2 GB of raw UTF-8 FineWeb-Edu text (~10.0B GPT-2 BPE tokens).
+Target budget (8x H100/H200 default): ~152.0 GB of raw UTF-8 text (~32.0B cl100k tokens) on the
+existing BlueVela 4-shard cmix Nemotron-CC + Math blend (ZERO downloads / ZERO extra disk).
 Every arm uses:
   - Identical backbone sequence length: 4096 tokens/latents
-  - Exact byte-matched total training data (~46.2 GB raw UTF-8)
-  - FSDP-2 (stage 2), block gradient checkpointing, torch.compile=true, bf16
+  - Exact byte-matched total training data (~152.0 GB raw UTF-8) and byte-matched milestones (4/8/16/24/32B cl100k-eq)
+  - FSDP-2 (stage 0), block gradient checkpointing, torch.compile=true, bf16
+  - W&B logging (`learned-tokenizer-400m-32B`) + `save_interval: 500`, `max_to_keep: 2`, `load_args` auto-resume
   - Exact `bytes_per_token` so W&B & stdout log apple-to-apple `train-bpb` and `val-bpb`!
 """
 
@@ -51,8 +53,11 @@ def build_h100_config(
     warmup_steps: int,
     decay_steps: int,
     lr: float = 1.0e-3,
-    wandb_project: str = "learned-tokenizer-400m-nemotron",
+    wandb_project: str = "learned-tokenizer-400m-32B",
+    token_milestones_b: list[float] | None = None,
 ) -> tuple[str, dict]:
+    if token_milestones_b is None:
+        token_milestones_b = [4, 8, 16, 24, 32]
     cfg = {
         "datasets": [dataset_entry],
         "tokenizer_args": {
@@ -66,13 +71,13 @@ def build_h100_config(
             "tuning_method": "pretraining",
         },
         "save_args": {
-            "save_path": f"/proj/dmfexp/nima/checkpoints/learned_tokenizer/{name}",
+            "save_path": f"/proj/dmfexp/nima/checkpoints/learned_tokenizer_32B/{name}",
             "save_interval": 500,
             "max_to_keep": 2,
-            "token_milestones_b": [2, 5, 10],
+            "token_milestones_b": token_milestones_b,
         },
         "load_args": {
-            "load_path": f"/proj/dmfexp/nima/checkpoints/learned_tokenizer/{name}",
+            "load_path": f"/proj/dmfexp/nima/checkpoints/learned_tokenizer_32B/{name}",
         },
         "logging_args": {
             "log_interval": 10,
@@ -84,7 +89,7 @@ def build_h100_config(
         },
         "training_parameters": {
             "num_training_steps": num_steps,
-            "eval_interval": 500,
+            "eval_interval": 2000,
             "eval_during_training": True,
             "micro_batch_size": micro_batch_size,
             "gradient_accumulation_steps": grad_accum,
@@ -127,12 +132,18 @@ def write_yaml(path: Path, comment: str, data: dict) -> None:
 
 
 def main() -> None:
-    # Existing 10.4B-token (~49 GB) Nemotron-CC web shard on BlueVela's fast dmfexp shared storage
-    # (ZERO downloads & ZERO extra cluster disk space needed!).
-    # Can be swapped to /proj/datasets/archive/web_deduped/fineweb-edu/<shard> if desired.
-    existing_shard = "/proj/dmfexp/datasets-shared/granite-4-cmix-FULL/web-nemotron-cc-hq-p2_0"
-    granite_tok = "/proj/dmfexp/datasets-shared/granite-4-cmix-FULL/tokenizers/granite-4.0-tiktoken"
-    target_bytes = 46.2e9  # ~46.2 GB raw UTF-8 text (~10.0B BPE tokens)
+    # Full 4-shard cmix Nemotron-CC + Math blend already on BlueVela's fast dmfexp shared storage
+    # (matches cmix_400M_baseline_switch.yml: ~30B+ unique tokens, ZERO downloads & ZERO extra disk!).
+    cmix_root = "/proj/dmfexp/datasets-shared/granite-4-cmix-FULL"
+    cmix_blend = [
+        0.35, f"{cmix_root}/web-nemotron-cc-hq-p2_0",
+        0.35, f"{cmix_root}/web-nemotron-cc-hq-p2_1",
+        0.15, f"{cmix_root}/megamath-web-pro_0",
+        0.15, f"{cmix_root}/finemath-3plus-rewritten_0",
+    ]
+    granite_tok = f"{cmix_root}/tokenizers/granite-4.0-tiktoken"
+    # 32.0B cl100k tokens (~152.0 GB raw UTF-8 text) — exact match to cmix_400M_baseline_switch.yml!
+    target_bytes = 152.0e9
     n_gpus = 8
 
     # Exact bytes_per_token ratios (for apple-to-apple W&B `bpb` logging across all arms)
@@ -141,6 +152,14 @@ def main() -> None:
     BPT_C4K = 3.3260
     BPT_BYTES = 1.0000
 
+    # Exact byte-matched milestones corresponding to [4, 8, 16, 24, 32]B cl100k tokens
+    # (= [19.0, 38.0, 76.0, 114.0, 152.0] GB raw UTF-8 text; final milestone nudged -0.05B so floor hits last step)
+    def byte_matched_milestones(bpt: float, total_tokens_b: float) -> list[float]:
+        cl100k_milestones = [4.0, 8.0, 16.0, 24.0, 32.0]
+        ms = [round(m * BPT_CL100K / bpt, 2) for m in cl100k_milestones]
+        ms[-1] = min(ms[-1], round(total_tokens_b - 0.05, 2))
+        return ms
+
     def native_megatron_ds(name: str, seq_len: int) -> dict:
         return {
             "class_name": "MegatronDataset",
@@ -148,8 +167,8 @@ def main() -> None:
             "data_sampling_ratio": 1,
             "class_args": {
                 "eval_steps": 4,
-                "data_cache_path": f"/proj/dmfexp/nima/.cache/megatron_lt/{name}",
-                "data_path": [1.0, existing_shard],
+                "data_cache_path": f"/proj/dmfexp/nima/.cache/megatron_lt_32B/{name}",
+                "data_path": cmix_blend,
                 "split": "99,0.5,0.5",
                 "sequence_length": seq_len,
             },
@@ -157,7 +176,7 @@ def main() -> None:
 
     def retok_ds(target_mode: str, seq_len: int, target_tok: str | None = None, c4k_json: str | None = None) -> dict:
         cargs = {
-            "data_prefix": existing_shard,
+            "data_prefix": cmix_blend,
             "source_tokenizer_name": granite_tok,
             "target_mode": target_mode,
             "split": "99,0.5,0.5",
@@ -208,8 +227,8 @@ def main() -> None:
             name="lt_400M_bpe_gpt2",
             comment=(
                 "Baseline #0a: Standard Dense GPT-2 50k BPE (403.88M total: 51.51M emb + 352.36M 21L backbone).\n"
-                "ZERO-DISK on-the-fly retokenization from existing BlueVela shard web-nemotron-cc-hq-p2_0.\n"
-                f"8x GPU: mbs=8 x ga=2 x 4096 tok = 524,288 tok/step (2.42 MB/step) x {steps_gpt2} steps = 46.2 GB UTF-8 (~10.0B BPE tok)."
+                "ZERO-DISK on-the-fly retokenization from BlueVela 4-shard cmix Nemotron-CC + Math blend.\n"
+                f"8x GPU: mbs=8 x ga=2 x 4096 tok = 524,288 tok/step (2.42 MB/step) x {steps_gpt2} steps = 152.0 GB UTF-8 (~32.0B cl100k-eq)."
             ),
             model_cfg=m_gpt2,
             tokenizer_name="tokenizers/gpt2",
@@ -217,8 +236,9 @@ def main() -> None:
             micro_batch_size=8,
             grad_accum=2,
             num_steps=steps_gpt2,
-            warmup_steps=500,
-            decay_steps=max(1000, steps_gpt2 // 5),
+            warmup_steps=2000,
+            decay_steps=max(2000, steps_gpt2 // 10),
+            token_milestones_b=byte_matched_milestones(BPT_GPT2, steps_gpt2 * n_gpus * 8 * 2 * 4096 / 1e9),
         ),
     )
 
@@ -253,9 +273,9 @@ def main() -> None:
         *build_h100_config(
             name="lt_400M_bpe_cl100k",
             comment=(
-                "Baseline #0b: Standard Dense cl100k/Granite 100k BPE (404.79M total: 102.76M emb + 302.03M 18L backbone).\n"
-                "Native MegatronDataset directly on existing BlueVela shard web-nemotron-cc-hq-p2_0 (ZERO extra disk).\n"
-                f"8x GPU: mbs=4 x ga=4 x 4096 tok = 524,288 tok/step (2.49 MB/step) x {steps_cl100k} steps = 46.2 GB UTF-8."
+                "Baseline #0b (Wave 1 Anchor): Standard Dense cl100k/Granite 100k BPE (404.79M total: 102.76M emb + 302.03M 18L backbone).\n"
+                "Native MegatronDataset directly on BlueVela 4-shard cmix Nemotron-CC + Math blend (ZERO extra disk).\n"
+                f"8x GPU: mbs=4 x ga=4 x 4096 tok = 524,288 tok/step (2.49 MB/step) x {steps_cl100k} steps = 152.0 GB UTF-8 (32.0B cl100k tok)."
             ),
             model_cfg=m_cl100k,
             tokenizer_name=granite_tok,
@@ -263,8 +283,9 @@ def main() -> None:
             micro_batch_size=4,
             grad_accum=4,
             num_steps=steps_cl100k,
-            warmup_steps=500,
-            decay_steps=max(1000, steps_cl100k // 5),
+            warmup_steps=2000,
+            decay_steps=max(2000, steps_cl100k // 10),
+            token_milestones_b=byte_matched_milestones(BPT_CL100K, steps_cl100k * n_gpus * 4 * 4 * 4096 / 1e9),
         ),
     )
 
@@ -297,14 +318,15 @@ def main() -> None:
         "mlp_blocks": mlp,
     }
     steps_c4k_conv = int(round(target_bytes / (n_gpus * 8 * 3 * 4096 * BPT_C4K)))
+    c4k_milestones = byte_matched_milestones(BPT_C4K, steps_c4k_conv * n_gpus * 8 * 3 * 4096 / 1e9)
     write_yaml(
         OUT_DIR / "lt_400M_compact4k_conv_s1.yml",
         *build_h100_config(
             name="lt_400M_compact4k_conv_s1",
             comment=(
-                "Winner #1 (Best BPC + Tiny Vocab): Compact-4k Pure Causal Conv1D k=5, s=1 (393.80M total: 2.10M emb + 5.78M conv + 385.92M 23L backbone).\n"
-                "ZERO-DISK on-the-fly lossless LUT retokenization from existing BlueVela shard web-nemotron-cc-hq-p2_0.\n"
-                f"8x GPU: mbs=8 x ga=3 x 4096 pcs = 786,432 pcs/step (2.62 MB/step) x {steps_c4k_conv} steps = 46.2 GB UTF-8."
+                "Winner #1 (Wave 1 Best BPC + Tiny Vocab): Compact-4k Pure Causal Conv1D k=5, s=1 (393.80M total: 2.10M emb + 5.78M conv + 385.92M 23L backbone).\n"
+                "ZERO-DISK on-the-fly lossless LUT retokenization from BlueVela 4-shard cmix Nemotron-CC + Math blend.\n"
+                f"8x GPU: mbs=8 x ga=3 x 4096 pcs = 786,432 pcs/step (2.62 MB/step) x {steps_c4k_conv} steps = 152.0 GB UTF-8 (~32.0B cl100k-eq)."
             ),
             model_cfg=m_c4k_conv,
             tokenizer_name="tokenizers/compact4k",
@@ -312,8 +334,9 @@ def main() -> None:
             micro_batch_size=8,
             grad_accum=3,
             num_steps=steps_c4k_conv,
-            warmup_steps=500,
-            decay_steps=max(1000, steps_c4k_conv // 5),
+            warmup_steps=2000,
+            decay_steps=max(2000, steps_c4k_conv // 10),
+            token_milestones_b=c4k_milestones,
         ),
     )
 
@@ -325,8 +348,8 @@ def main() -> None:
             name="lt_400M_compact4k_w4_s1",
             comment=(
                 "Winner #1b (Local-Attn Alternative): Compact-4k Block-Local Causal Attention W=4, s=1 (398.71M total: 2.10M emb + 10.69M local-attn + 385.92M 23L backbone).\n"
-                "ZERO-DISK on-the-fly lossless LUT retokenization from existing BlueVela shard web-nemotron-cc-hq-p2_0.\n"
-                f"8x GPU: mbs=8 x ga=3 x 4096 pcs = 786,432 pcs/step (2.62 MB/step) x {steps_c4k_conv} steps = 46.2 GB UTF-8."
+                "ZERO-DISK on-the-fly lossless LUT retokenization from BlueVela 4-shard cmix Nemotron-CC + Math blend.\n"
+                f"8x GPU: mbs=8 x ga=3 x 4096 pcs = 786,432 pcs/step (2.62 MB/step) x {steps_c4k_conv} steps = 152.0 GB UTF-8 (~32.0B cl100k-eq)."
             ),
             model_cfg=m_c4k_w4,
             tokenizer_name="tokenizers/compact4k",
@@ -334,8 +357,9 @@ def main() -> None:
             micro_batch_size=8,
             grad_accum=3,
             num_steps=steps_c4k_conv,
-            warmup_steps=500,
-            decay_steps=max(1000, steps_c4k_conv // 5),
+            warmup_steps=2000,
+            decay_steps=max(2000, steps_c4k_conv // 10),
+            token_milestones_b=c4k_milestones,
         ),
     )
 
@@ -380,10 +404,10 @@ def main() -> None:
         *build_h100_config(
             name="lt_400M_compact4k_s2_hybrid",
             comment=(
-                "Winner #2 (Context Compression + Highest Throughput): Compact-4k Stride-2 Hybrid U-Net (394.99M total: 2.10M emb + 23.75M tok/detok + 369.14M 22L backbone).\n"
-                "~6.65 bytes/latent (1.44x context compression above GPT-2 BPE)! 8192 pcs -> 4096 backbone latents (~27.3 KB/seq).\n"
-                "ZERO-DISK on-the-fly lossless LUT retokenization from existing BlueVela shard web-nemotron-cc-hq-p2_0.\n"
-                f"8x GPU: mbs=6 x ga=2 x 8192 pcs = 786,432 pcs/step (2.62 MB/step) x {steps_c4k_s2} steps = 46.2 GB UTF-8."
+                "Winner #2 (Wave 1 Context Compression): Compact-4k Stride-2 Hybrid U-Net (394.99M total: 2.10M emb + 23.75M tok/detok + 369.14M 22L backbone).\n"
+                "~6.65 bytes/latent (1.40x KV-cache compression vs cl100k)! 8192 pcs -> 4096 backbone latents (~27.3 KB/seq).\n"
+                "ZERO-DISK on-the-fly lossless LUT retokenization from BlueVela 4-shard cmix Nemotron-CC + Math blend.\n"
+                f"8x GPU: mbs=6 x ga=2 x 8192 pcs = 786,432 pcs/step (2.62 MB/step) x {steps_c4k_s2} steps = 152.0 GB UTF-8 (~32.0B cl100k-eq)."
             ),
             model_cfg=m_c4k_s2,
             tokenizer_name="tokenizers/compact4k",
@@ -391,8 +415,125 @@ def main() -> None:
             micro_batch_size=6,
             grad_accum=2,
             num_steps=steps_c4k_s2,
-            warmup_steps=500,
-            decay_steps=max(1000, steps_c4k_s2 // 5),
+            warmup_steps=2000,
+            decay_steps=max(2000, steps_c4k_s2 // 10),
+            token_milestones_b=c4k_milestones,
+        ),
+    )
+
+    # --- 4b) Pyramid #1 (Continuous 4x Inference Speedup): Compact-4k 2-Stage Pyramid s=(2,2) (395.4M, 21L, 13.3 B/latent!) ---
+    # 8 GPUs * mbs=3 * ga=2 * 16384 pcs (=4096 backbone latents! 2.8x KV-cache compression vs cl100k!) = 786,432 pcs/step = 2.62 MB/step
+    sm, mlp = make_backbone_blocks(21)
+    m_c4k_s4_cont = {
+        "model_type": "learned_tokenizer",
+        "vocab_size": 4096,
+        "d_local": 512,
+        "hidden_size": 1024,
+        "num_layers": 21,
+        "max_position_embeddings": 4096,
+        "normalization_function": "rmsnorm",
+        "layer_norm_epsilon": 1.0e-5,
+        "position_embedding_type": "rope",
+        "rope_dim": 64,
+        "initializer_range": 0.02,
+        "init_method": "normal",
+        "tie_word_embeddings": True,
+        "bos_token_id": 4095,
+        "eos_token_id": 4095,
+        "pad_token_id": 4095,
+        "strides": [2, 2],
+        "stage_kernels": [4, 4],
+        "block_type": "hybrid",
+        "enc_pre_layers": 2,
+        "stage_post_layers": 1,
+        "dec_post_layers": 2,
+        "res_kernel_size": 5,
+        "local_n_heads": 8,
+        "local_window_size": 16,
+        "use_conv_stride": True,
+        "direct_input_concat": True,
+        "use_unet_skips": True,
+        "bytes_per_token": BPT_C4K,
+        "sequence_mixer_blocks": sm,
+        "mlp_blocks": mlp,
+    }
+    steps_c4k_s4 = int(round(target_bytes / (n_gpus * 3 * 2 * 16384 * BPT_C4K)))
+    write_yaml(
+        OUT_DIR / "lt_400M_compact4k_s4_pyramid.yml",
+        *build_h100_config(
+            name="lt_400M_compact4k_s4_pyramid",
+            comment=(
+                "Pyramid #1 (Continuous 4x Latent Inference Speedup): Compact-4k 2-Stage Continuous Pyramid s=(2,2) (395.40M total: 2.10M emb + 40.94M pyramid + 352.36M 21L backbone).\n"
+                "~13.30 bytes/latent (2.80x KV-cache & backbone compression vs cl100k BPE)! 16,384 pcs -> 4,096 latents (~54.5 KB/seq!).\n"
+                f"8x GPU: mbs=3 x ga=2 x 16384 pcs = 786,432 pcs/step (2.62 MB/step) x {steps_c4k_s4} steps = 152.0 GB UTF-8 (~32B BPE tok)."
+            ),
+            model_cfg=m_c4k_s4_cont,
+            tokenizer_name="tokenizers/compact4k",
+            dataset_entry=retok_ds("compact4k", seq_len=16384, c4k_json="tokenizers/compact4k/compact4k_vocab.json"),
+            micro_batch_size=3,
+            grad_accum=2,
+            num_steps=steps_c4k_s4,
+            warmup_steps=2000,
+            decay_steps=max(2000, steps_c4k_s4 // 10),
+            token_milestones_b=c4k_milestones,
+        ),
+    )
+
+    # --- 4c) Pyramid #2 (High-Codebook FSQ 4x Inference Speedup): Compact-4k 2-Stage FSQ-16k Pyramid s=(2,2) (405.9M, 20L) ---
+    sm, mlp = make_backbone_blocks(20)
+    m_c4k_s4_fsq = {
+        "model_type": "learned_tokenizer",
+        "vocab_size": 4096,
+        "d_local": 512,
+        "hidden_size": 1024,
+        "num_layers": 20,
+        "max_position_embeddings": 4096,
+        "normalization_function": "rmsnorm",
+        "layer_norm_epsilon": 1.0e-5,
+        "position_embedding_type": "rope",
+        "rope_dim": 64,
+        "initializer_range": 0.02,
+        "init_method": "normal",
+        "tie_word_embeddings": True,
+        "bos_token_id": 4095,
+        "eos_token_id": 4095,
+        "pad_token_id": 4095,
+        "strides": [2, 2],
+        "stage_kernels": [4, 4],
+        "block_type": "hybrid",
+        "enc_pre_layers": 2,
+        "stage_post_layers": 1,
+        "dec_post_layers": 2,
+        "res_kernel_size": 5,
+        "local_n_heads": 8,
+        "local_window_size": 16,
+        "use_conv_stride": True,
+        "direct_input_concat": False,
+        "use_unet_skips": True,
+        "fsq_levels": [8, 8, 8, 8, 4],
+        "fsq_alpha": 0.05,
+        "bytes_per_token": BPT_C4K,
+        "sequence_mixer_blocks": sm,
+        "mlp_blocks": mlp,
+    }
+    write_yaml(
+        OUT_DIR / "lt_400M_compact4k_s4_fsq16k_pyramid.yml",
+        *build_h100_config(
+            name="lt_400M_compact4k_s4_fsq16k_pyramid",
+            comment=(
+                "Pyramid #2 (High-Codebook FSQ 4x Inference Speedup): Compact-4k 2-Stage FSQ-16k Pyramid s=(2,2) (405.90M total: 2.10M emb + 68.22M pyramid+FSQ16k + 335.58M 20L backbone).\n"
+                "16,384 discrete codes per level (levels=[8,8,8,8,4], fsq_alpha=0.05 anti-collapse) -> ~13.30 bytes/latent (2.80x KV-cache compression vs cl100k!).\n"
+                f"8x GPU: mbs=3 x ga=2 x 16384 pcs = 786,432 pcs/step (2.62 MB/step) x {steps_c4k_s4} steps = 152.0 GB UTF-8 (~32B BPE tok)."
+            ),
+            model_cfg=m_c4k_s4_fsq,
+            tokenizer_name="tokenizers/compact4k",
+            dataset_entry=retok_ds("compact4k", seq_len=16384, c4k_json="tokenizers/compact4k/compact4k_vocab.json"),
+            micro_batch_size=3,
+            grad_accum=2,
+            num_steps=steps_c4k_s4,
+            warmup_steps=2000,
+            decay_steps=max(2000, steps_c4k_s4 // 10),
+            token_milestones_b=c4k_milestones,
         ),
     )
 
@@ -437,10 +578,10 @@ def main() -> None:
         *build_h100_config(
             name="lt_400M_byte_s4_hybrid_unet",
             comment=(
-                "Winner #3 (Tokenizer-Free Universal UTF-8 / Multimodal): Pure Byte 2-Stage Hybrid s=(2,2) U-Net (398.22M total: 0.13M emb + 45.72M U-Net + 352.36M 21L backbone).\n"
+                "Winner #3 (Wave 2 Tokenizer-Free Universal UTF-8 / Multimodal): Pure Byte 2-Stage Hybrid s=(2,2) U-Net (398.22M total: 0.13M emb + 45.72M U-Net + 352.36M 21L backbone).\n"
                 "16,384 raw bytes -> 4096 backbone latents (4.00 B/latent, identical 352M backbone to GPT-2 BPE!).\n"
-                "ZERO-DISK on-the-fly lossless byte decoding from existing BlueVela shard web-nemotron-cc-hq-p2_0.\n"
-                f"8x GPU: mbs=4 x ga=4 x 16384 bytes = 2.10 MB/step x {steps_byte_s4} steps = 46.2 GB UTF-8."
+                "ZERO-DISK on-the-fly lossless byte decoding from BlueVela 4-shard cmix Nemotron-CC + Math blend.\n"
+                f"8x GPU: mbs=4 x ga=4 x 16384 bytes = 2.10 MB/step x {steps_byte_s4} steps = 152.0 GB UTF-8 (~32.0B cl100k-eq)."
             ),
             model_cfg=m_byte_s4,
             tokenizer_name="tokenizers/utf8_bytes",
@@ -448,8 +589,9 @@ def main() -> None:
             micro_batch_size=4,
             grad_accum=4,
             num_steps=steps_byte_s4,
-            warmup_steps=500,
-            decay_steps=max(1000, steps_byte_s4 // 5),
+            warmup_steps=2000,
+            decay_steps=max(2000, steps_byte_s4 // 10),
+            token_milestones_b=byte_matched_milestones(BPT_BYTES, steps_byte_s4 * n_gpus * 4 * 4 * 16384 / 1e9),
         ),
     )
 
@@ -577,6 +719,33 @@ def main() -> None:
         OUT_DIR / "smoke_4090_byte_s4_hybrid.yml",
         "12-step local RTX 4090 smoke test of lm_engine.pretrain + learned_tokenizer (Pure Byte 2-Stage Hybrid s=4 U-Net).",
         smoke_byte,
+    )
+
+    # Also a 12-step local smoke test for Compact-4k 2-Stage FSQ-16k Pyramid s=(2,2)!
+    smoke_fsq = yaml.safe_load(yaml.safe_dump(smoke_cfg))
+    smoke_fsq["datasets"][0]["class_args"]["sequence_length"] = 1024
+    smoke_fsq["model_args"]["pretrained_config"].update(
+        {
+            "strides": [2, 2],
+            "stage_kernels": [4, 4],
+            "block_type": "hybrid",
+            "enc_pre_layers": 2,
+            "stage_post_layers": 1,
+            "dec_post_layers": 2,
+            "local_n_heads": 4,
+            "local_window_size": 16,
+            "use_conv_stride": True,
+            "direct_input_concat": False,
+            "use_unet_skips": True,
+            "fsq_levels": [8, 8, 8, 8, 4],
+            "fsq_alpha": 0.05,
+        }
+    )
+    smoke_fsq["save_args"]["save_path"] = "/tmp/dolomite_smoke_c4k_s4_fsq16k"
+    write_yaml(
+        OUT_DIR / "smoke_4090_compact4k_s4_fsq16k_pyramid.yml",
+        "12-step local RTX 4090 smoke test of lm_engine.pretrain + learned_tokenizer (Compact-4k 2-Stage FSQ-16k Pyramid s=(2,2)).",
+        smoke_fsq,
     )
 
 
