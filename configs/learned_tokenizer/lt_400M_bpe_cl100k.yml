@@ -1,18 +1,17 @@
 # Baseline #0b: Standard Dense cl100k/Granite 100k BPE (404.79M total: 102.76M emb + 302.03M 18L backbone).
-# 8x H100: mbs=4 x ga=4 x 4096 tok = 524,288 tok/step (2.49 MB/step) x 18562 steps = 46.2 GB UTF-8.
+# Native MegatronDataset directly on existing BlueVela shard web-nemotron-cc-hq-p2_0 (ZERO extra disk).
+# 8x GPU: mbs=4 x ga=4 x 4096 tok = 524,288 tok/step (2.49 MB/step) x 18562 steps = 46.2 GB UTF-8.
 datasets:
 - class_name: MegatronDataset
   data_name: Megatron
   data_sampling_ratio: 1
   class_args:
-    eval_steps: 8
+    eval_steps: 4
     data_cache_path: /proj/dmfexp/nima/.cache/megatron_lt/lt_400M_bpe_cl100k
-    train_data_path:
-    - /proj/dmfexp/nima/datasets/fineweb_edu_lt_10BT/fineweb_edu_cl100k_train
-    val_data_path:
-    - /proj/dmfexp/nima/datasets/fineweb_edu_lt_10BT/fineweb_edu_cl100k_val
-    test_data_path:
-    - /proj/dmfexp/nima/datasets/fineweb_edu_lt_10BT/fineweb_edu_cl100k_val
+    data_path:
+    - 1.0
+    - /proj/dmfexp/datasets-shared/granite-4-cmix-FULL/web-nemotron-cc-hq-p2_0
+    split: 99,0.5,0.5
     sequence_length: 4096
 tokenizer_args:
   tokenizer_name: /proj/dmfexp/datasets-shared/granite-4-cmix-FULL/tokenizers/granite-4.0-tiktoken
@@ -200,7 +199,7 @@ logging_args:
   log_interval: 10
   experiments_tracker_name: wandb
   wandb_args:
-    project: learned-tokenizer-400m-fineweb
+    project: learned-tokenizer-400m-nemotron
     name: lt_400M_bpe_cl100k
 training_parameters:
   num_training_steps: 18562

@@ -44,33 +44,17 @@ def build_h100_config(
     comment: str,
     model_cfg: dict,
     tokenizer_name: str,
-    train_data_prefix: str,
-    val_data_prefix: str,
-    seq_len: int,
+    dataset_entry: dict,
     micro_batch_size: int,
     grad_accum: int,
     num_steps: int,
     warmup_steps: int,
     decay_steps: int,
     lr: float = 1.0e-3,
-    wandb_project: str = "learned-tokenizer-400m-fineweb",
+    wandb_project: str = "learned-tokenizer-400m-nemotron",
 ) -> tuple[str, dict]:
     cfg = {
-        "datasets": [
-            {
-                "class_name": "MegatronDataset",
-                "data_name": "Megatron",
-                "data_sampling_ratio": 1,
-                "class_args": {
-                    "eval_steps": 8,
-                    "data_cache_path": f"/proj/dmfexp/nima/.cache/megatron_lt/{name}",
-                    "train_data_path": [train_data_prefix],
-                    "val_data_path": [val_data_prefix],
-                    "test_data_path": [val_data_prefix],
-                    "sequence_length": seq_len,
-                },
-            }
-        ],
+        "datasets": [dataset_entry],
         "tokenizer_args": {
             "tokenizer_name": tokenizer_name,
         },
@@ -143,18 +127,56 @@ def write_yaml(path: Path, comment: str, data: dict) -> None:
 
 
 def main() -> None:
-    data_root = "/proj/dmfexp/nima/datasets/fineweb_edu_lt_10BT"
-    target_bytes = 46.2e9  # ~46.2 GB raw UTF-8 text (~10.0B GPT-2 BPE tokens)
+    # Existing 10.4B-token (~49 GB) Nemotron-CC web shard on BlueVela's fast dmfexp shared storage
+    # (ZERO downloads & ZERO extra cluster disk space needed!).
+    # Can be swapped to /proj/datasets/archive/web_deduped/fineweb-edu/<shard> if desired.
+    existing_shard = "/proj/dmfexp/datasets-shared/granite-4-cmix-FULL/web-nemotron-cc-hq-p2_0"
+    granite_tok = "/proj/dmfexp/datasets-shared/granite-4-cmix-FULL/tokenizers/granite-4.0-tiktoken"
+    target_bytes = 46.2e9  # ~46.2 GB raw UTF-8 text (~10.0B BPE tokens)
     n_gpus = 8
 
-    # Exact FineWeb-Edu bytes_per_token ratios
+    # Exact bytes_per_token ratios (for apple-to-apple W&B `bpb` logging across all arms)
     BPT_GPT2 = 4.6197
     BPT_CL100K = 4.7473
     BPT_C4K = 3.3260
     BPT_BYTES = 1.0000
 
+    def native_megatron_ds(name: str, seq_len: int) -> dict:
+        return {
+            "class_name": "MegatronDataset",
+            "data_name": "Megatron",
+            "data_sampling_ratio": 1,
+            "class_args": {
+                "eval_steps": 4,
+                "data_cache_path": f"/proj/dmfexp/nima/.cache/megatron_lt/{name}",
+                "data_path": [1.0, existing_shard],
+                "split": "99,0.5,0.5",
+                "sequence_length": seq_len,
+            },
+        }
+
+    def retok_ds(target_mode: str, seq_len: int, target_tok: str | None = None, c4k_json: str | None = None) -> dict:
+        cargs = {
+            "data_prefix": existing_shard,
+            "source_tokenizer_name": granite_tok,
+            "target_mode": target_mode,
+            "split": "99,0.5,0.5",
+            "sequence_length": seq_len,
+            "eval_steps": 4,
+            "num_workers": 4,
+        }
+        if c4k_json is not None:
+            cargs["compact_vocab_json"] = c4k_json
+        if target_tok is not None:
+            cargs["target_tokenizer_name"] = target_tok
+        return {
+            "class_name": "RetokenizedMegatronDataset",
+            "data_name": f"Retok_{target_mode}",
+            "data_sampling_ratio": 1,
+            "class_args": cargs,
+        }
+
     # --- 1) Baseline #0a: GPT-2 50k BPE (403.9M params, 21L) ---
-    # 8 GPUs * mbs=8 * ga=2 * 4096 tok = 524,288 tok/step = 2.422 MB/step -> 19,075 steps = 46.2 GB
     sm, mlp = make_backbone_blocks(21)
     m_gpt2 = {
         "model_type": "gpt_base",
@@ -186,13 +208,12 @@ def main() -> None:
             name="lt_400M_bpe_gpt2",
             comment=(
                 "Baseline #0a: Standard Dense GPT-2 50k BPE (403.88M total: 51.51M emb + 352.36M 21L backbone).\n"
-                f"8x H100: mbs=8 x ga=2 x 4096 tok = 524,288 tok/step (2.42 MB/step) x {steps_gpt2} steps = 46.2 GB UTF-8 (~10.0B BPE tok)."
+                "ZERO-DISK on-the-fly retokenization from existing BlueVela shard web-nemotron-cc-hq-p2_0.\n"
+                f"8x GPU: mbs=8 x ga=2 x 4096 tok = 524,288 tok/step (2.42 MB/step) x {steps_gpt2} steps = 46.2 GB UTF-8 (~10.0B BPE tok)."
             ),
             model_cfg=m_gpt2,
             tokenizer_name="tokenizers/gpt2",
-            train_data_prefix=f"{data_root}/fineweb_edu_gpt2_train",
-            val_data_prefix=f"{data_root}/fineweb_edu_gpt2_val",
-            seq_len=4096,
+            dataset_entry=retok_ds("hf_tokenizer", seq_len=4096, target_tok="tokenizers/gpt2"),
             micro_batch_size=8,
             grad_accum=2,
             num_steps=steps_gpt2,
@@ -233,13 +254,12 @@ def main() -> None:
             name="lt_400M_bpe_cl100k",
             comment=(
                 "Baseline #0b: Standard Dense cl100k/Granite 100k BPE (404.79M total: 102.76M emb + 302.03M 18L backbone).\n"
-                f"8x H100: mbs=4 x ga=4 x 4096 tok = 524,288 tok/step (2.49 MB/step) x {steps_cl100k} steps = 46.2 GB UTF-8."
+                "Native MegatronDataset directly on existing BlueVela shard web-nemotron-cc-hq-p2_0 (ZERO extra disk).\n"
+                f"8x GPU: mbs=4 x ga=4 x 4096 tok = 524,288 tok/step (2.49 MB/step) x {steps_cl100k} steps = 46.2 GB UTF-8."
             ),
             model_cfg=m_cl100k,
-            tokenizer_name="/proj/dmfexp/datasets-shared/granite-4-cmix-FULL/tokenizers/granite-4.0-tiktoken",
-            train_data_prefix=f"{data_root}/fineweb_edu_cl100k_train",
-            val_data_prefix=f"{data_root}/fineweb_edu_cl100k_val",
-            seq_len=4096,
+            tokenizer_name=granite_tok,
+            dataset_entry=native_megatron_ds("lt_400M_bpe_cl100k", seq_len=4096),
             micro_batch_size=4,
             grad_accum=4,
             num_steps=steps_cl100k,
@@ -249,7 +269,6 @@ def main() -> None:
     )
 
     # --- 3) Winner #1: Compact-4k + Pure Causal Conv1D (s=1, 393.8M params, 23L) ---
-    # 8 GPUs * mbs=8 * ga=3 * 4096 pcs = 786,432 pcs/step = 2.616 MB/step -> ~17,663 steps = 46.2 GB
     sm, mlp = make_backbone_blocks(23)
     m_c4k_conv = {
         "model_type": "learned_tokenizer",
@@ -284,13 +303,12 @@ def main() -> None:
             name="lt_400M_compact4k_conv_s1",
             comment=(
                 "Winner #1 (Best BPC + Tiny Vocab): Compact-4k Pure Causal Conv1D k=5, s=1 (393.80M total: 2.10M emb + 5.78M conv + 385.92M 23L backbone).\n"
-                f"8x H100: mbs=8 x ga=3 x 4096 pcs = 786,432 pcs/step (2.62 MB/step) x {steps_c4k_conv} steps = 46.2 GB UTF-8."
+                "ZERO-DISK on-the-fly lossless LUT retokenization from existing BlueVela shard web-nemotron-cc-hq-p2_0.\n"
+                f"8x GPU: mbs=8 x ga=3 x 4096 pcs = 786,432 pcs/step (2.62 MB/step) x {steps_c4k_conv} steps = 46.2 GB UTF-8."
             ),
             model_cfg=m_c4k_conv,
             tokenizer_name="tokenizers/compact4k",
-            train_data_prefix=f"{data_root}/fineweb_edu_compact4k_train",
-            val_data_prefix=f"{data_root}/fineweb_edu_compact4k_val",
-            seq_len=4096,
+            dataset_entry=retok_ds("compact4k", seq_len=4096, c4k_json="tokenizers/compact4k/compact4k_vocab.json"),
             micro_batch_size=8,
             grad_accum=3,
             num_steps=steps_c4k_conv,
@@ -307,13 +325,12 @@ def main() -> None:
             name="lt_400M_compact4k_w4_s1",
             comment=(
                 "Winner #1b (Local-Attn Alternative): Compact-4k Block-Local Causal Attention W=4, s=1 (398.71M total: 2.10M emb + 10.69M local-attn + 385.92M 23L backbone).\n"
-                f"8x H100: mbs=8 x ga=3 x 4096 pcs = 786,432 pcs/step (2.62 MB/step) x {steps_c4k_conv} steps = 46.2 GB UTF-8."
+                "ZERO-DISK on-the-fly lossless LUT retokenization from existing BlueVela shard web-nemotron-cc-hq-p2_0.\n"
+                f"8x GPU: mbs=8 x ga=3 x 4096 pcs = 786,432 pcs/step (2.62 MB/step) x {steps_c4k_conv} steps = 46.2 GB UTF-8."
             ),
             model_cfg=m_c4k_w4,
             tokenizer_name="tokenizers/compact4k",
-            train_data_prefix=f"{data_root}/fineweb_edu_compact4k_train",
-            val_data_prefix=f"{data_root}/fineweb_edu_compact4k_val",
-            seq_len=4096,
+            dataset_entry=retok_ds("compact4k", seq_len=4096, c4k_json="tokenizers/compact4k/compact4k_vocab.json"),
             micro_batch_size=8,
             grad_accum=3,
             num_steps=steps_c4k_conv,
@@ -323,7 +340,6 @@ def main() -> None:
     )
 
     # --- 4) Winner #2: Compact-4k + Stride-2 Hybrid U-Net (395.0M params, 22L, 6.65 B/latent!) ---
-    # 8 GPUs * mbs=6 * ga=2 * 8192 pcs (=4096 latents!) = 786,432 pcs/step = 2.616 MB/step
     sm, mlp = make_backbone_blocks(22)
     m_c4k_s2 = {
         "model_type": "learned_tokenizer",
@@ -366,13 +382,12 @@ def main() -> None:
             comment=(
                 "Winner #2 (Context Compression + Highest Throughput): Compact-4k Stride-2 Hybrid U-Net (394.99M total: 2.10M emb + 23.75M tok/detok + 369.14M 22L backbone).\n"
                 "~6.65 bytes/latent (1.44x context compression above GPT-2 BPE)! 8192 pcs -> 4096 backbone latents (~27.3 KB/seq).\n"
-                f"8x H100: mbs=6 x ga=2 x 8192 pcs = 786,432 pcs/step (2.62 MB/step) x {steps_c4k_s2} steps = 46.2 GB UTF-8."
+                "ZERO-DISK on-the-fly lossless LUT retokenization from existing BlueVela shard web-nemotron-cc-hq-p2_0.\n"
+                f"8x GPU: mbs=6 x ga=2 x 8192 pcs = 786,432 pcs/step (2.62 MB/step) x {steps_c4k_s2} steps = 46.2 GB UTF-8."
             ),
             model_cfg=m_c4k_s2,
             tokenizer_name="tokenizers/compact4k",
-            train_data_prefix=f"{data_root}/fineweb_edu_compact4k_train",
-            val_data_prefix=f"{data_root}/fineweb_edu_compact4k_val",
-            seq_len=8192,
+            dataset_entry=retok_ds("compact4k", seq_len=8192, c4k_json="tokenizers/compact4k/compact4k_vocab.json"),
             micro_batch_size=6,
             grad_accum=2,
             num_steps=steps_c4k_s2,
@@ -382,7 +397,6 @@ def main() -> None:
     )
 
     # --- 5) Winner #3: Pure UTF-8 Byte 2-Stage Hybrid U-Net s=(2,2) (398.2M params, 21L, V=256) ---
-    # 8 GPUs * mbs=4 * ga=4 * 16384 bytes (=4096 latents!) = 2,097,152 bytes/step = 2.10 MB/step
     sm, mlp = make_backbone_blocks(21)
     m_byte_s4 = {
         "model_type": "learned_tokenizer",
@@ -425,13 +439,12 @@ def main() -> None:
             comment=(
                 "Winner #3 (Tokenizer-Free Universal UTF-8 / Multimodal): Pure Byte 2-Stage Hybrid s=(2,2) U-Net (398.22M total: 0.13M emb + 45.72M U-Net + 352.36M 21L backbone).\n"
                 "16,384 raw bytes -> 4096 backbone latents (4.00 B/latent, identical 352M backbone to GPT-2 BPE!).\n"
-                f"8x H100: mbs=4 x ga=4 x 16384 bytes = 2.10 MB/step x {steps_byte_s4} steps = 46.2 GB UTF-8."
+                "ZERO-DISK on-the-fly lossless byte decoding from existing BlueVela shard web-nemotron-cc-hq-p2_0.\n"
+                f"8x GPU: mbs=4 x ga=4 x 16384 bytes = 2.10 MB/step x {steps_byte_s4} steps = 46.2 GB UTF-8."
             ),
             model_cfg=m_byte_s4,
             tokenizer_name="tokenizers/utf8_bytes",
-            train_data_prefix=f"{data_root}/fineweb_edu_bytes_train",
-            val_data_prefix=f"{data_root}/fineweb_edu_bytes_val",
-            seq_len=16384,
+            dataset_entry=retok_ds("bytes", seq_len=16384),
             micro_batch_size=4,
             grad_accum=4,
             num_steps=steps_byte_s4,

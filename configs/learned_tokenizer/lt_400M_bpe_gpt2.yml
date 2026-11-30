@@ -1,19 +1,19 @@
 # Baseline #0a: Standard Dense GPT-2 50k BPE (403.88M total: 51.51M emb + 352.36M 21L backbone).
-# 8x H100: mbs=8 x ga=2 x 4096 tok = 524,288 tok/step (2.42 MB/step) x 19075 steps = 46.2 GB UTF-8 (~10.0B BPE tok).
+# ZERO-DISK on-the-fly retokenization from existing BlueVela shard web-nemotron-cc-hq-p2_0.
+# 8x GPU: mbs=8 x ga=2 x 4096 tok = 524,288 tok/step (2.42 MB/step) x 19075 steps = 46.2 GB UTF-8 (~10.0B BPE tok).
 datasets:
-- class_name: MegatronDataset
-  data_name: Megatron
+- class_name: RetokenizedMegatronDataset
+  data_name: Retok_hf_tokenizer
   data_sampling_ratio: 1
   class_args:
-    eval_steps: 8
-    data_cache_path: /proj/dmfexp/nima/.cache/megatron_lt/lt_400M_bpe_gpt2
-    train_data_path:
-    - /proj/dmfexp/nima/datasets/fineweb_edu_lt_10BT/fineweb_edu_gpt2_train
-    val_data_path:
-    - /proj/dmfexp/nima/datasets/fineweb_edu_lt_10BT/fineweb_edu_gpt2_val
-    test_data_path:
-    - /proj/dmfexp/nima/datasets/fineweb_edu_lt_10BT/fineweb_edu_gpt2_val
+    data_prefix: /proj/dmfexp/datasets-shared/granite-4-cmix-FULL/web-nemotron-cc-hq-p2_0
+    source_tokenizer_name: /proj/dmfexp/datasets-shared/granite-4-cmix-FULL/tokenizers/granite-4.0-tiktoken
+    target_mode: hf_tokenizer
+    split: 99,0.5,0.5
     sequence_length: 4096
+    eval_steps: 4
+    num_workers: 4
+    target_tokenizer_name: tokenizers/gpt2
 tokenizer_args:
   tokenizer_name: tokenizers/gpt2
 model_args:
@@ -224,7 +224,7 @@ logging_args:
   log_interval: 10
   experiments_tracker_name: wandb
   wandb_args:
-    project: learned-tokenizer-400m-fineweb
+    project: learned-tokenizer-400m-nemotron
     name: lt_400M_bpe_gpt2
 training_parameters:
   num_training_steps: 19075

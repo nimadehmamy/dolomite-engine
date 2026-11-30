@@ -1,19 +1,19 @@
 # Winner #1b (Local-Attn Alternative): Compact-4k Block-Local Causal Attention W=4, s=1 (398.71M total: 2.10M emb + 10.69M local-attn + 385.92M 23L backbone).
-# 8x H100: mbs=8 x ga=3 x 4096 pcs = 786,432 pcs/step (2.62 MB/step) x 17663 steps = 46.2 GB UTF-8.
+# ZERO-DISK on-the-fly lossless LUT retokenization from existing BlueVela shard web-nemotron-cc-hq-p2_0.
+# 8x GPU: mbs=8 x ga=3 x 4096 pcs = 786,432 pcs/step (2.62 MB/step) x 17663 steps = 46.2 GB UTF-8.
 datasets:
-- class_name: MegatronDataset
-  data_name: Megatron
+- class_name: RetokenizedMegatronDataset
+  data_name: Retok_compact4k
   data_sampling_ratio: 1
   class_args:
-    eval_steps: 8
-    data_cache_path: /proj/dmfexp/nima/.cache/megatron_lt/lt_400M_compact4k_w4_s1
-    train_data_path:
-    - /proj/dmfexp/nima/datasets/fineweb_edu_lt_10BT/fineweb_edu_compact4k_train
-    val_data_path:
-    - /proj/dmfexp/nima/datasets/fineweb_edu_lt_10BT/fineweb_edu_compact4k_val
-    test_data_path:
-    - /proj/dmfexp/nima/datasets/fineweb_edu_lt_10BT/fineweb_edu_compact4k_val
+    data_prefix: /proj/dmfexp/datasets-shared/granite-4-cmix-FULL/web-nemotron-cc-hq-p2_0
+    source_tokenizer_name: /proj/dmfexp/datasets-shared/granite-4-cmix-FULL/tokenizers/granite-4.0-tiktoken
+    target_mode: compact4k
+    split: 99,0.5,0.5
     sequence_length: 4096
+    eval_steps: 4
+    num_workers: 4
+    compact_vocab_json: tokenizers/compact4k/compact4k_vocab.json
 tokenizer_args:
   tokenizer_name: tokenizers/compact4k
 model_args:
@@ -246,7 +246,7 @@ logging_args:
   log_interval: 10
   experiments_tracker_name: wandb
   wandb_args:
-    project: learned-tokenizer-400m-fineweb
+    project: learned-tokenizer-400m-nemotron
     name: lt_400M_compact4k_w4_s1
 training_parameters:
   num_training_steps: 17663
