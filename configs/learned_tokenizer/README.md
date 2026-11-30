@@ -19,7 +19,7 @@ Parameter-matched (~400M total) H100/H200 scaling suite comparing standard subwo
 ```bash
 cd /proj/dmfexp/nima/Code/dolomite-engine
 git fetch origin
-git checkout nima/learned-tokenizer
+git checkout nima-learned-tokenizer
 mkdir -p "$HOME/slurm_logs"
 ```
 
