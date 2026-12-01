@@ -1,7 +1,7 @@
 {
   "added_tokens_decoder": {
     "0": {
-      "content": "<0x00>",
+      "content": "Ā",
       "lstrip": false,
       "normalized": false,
       "rstrip": false,
@@ -9,12 +9,12 @@
       "special": true
     }
   },
-  "bos_token": "<0x00>",
+  "bos_token": "Ā",
   "clean_up_tokenization_spaces": false,
-  "eos_token": "<0x00>",
+  "eos_token": "Ā",
   "extra_special_tokens": {},
   "model_max_length": 1000000,
-  "pad_token": "<0x00>",
+  "pad_token": "Ā",
   "tokenizer_class": "PreTrainedTokenizer",
-  "unk_token": "<0x00>"
+  "unk_token": "Ā"
 }

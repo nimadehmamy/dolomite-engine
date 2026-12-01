@@ -1,6 +1,6 @@
 {
-  "bos_token": "<0x00>",
-  "eos_token": "<0x00>",
-  "pad_token": "<0x00>",
-  "unk_token": "<0x00>"
+  "bos_token": "Ā",
+  "eos_token": "Ā",
+  "pad_token": "Ā",
+  "unk_token": "Ā"
 }

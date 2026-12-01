@@ -14,7 +14,11 @@ experiments/learned-tokenizer/
 │   ├── pretrain_learned_tokenizer.sbatch  # Core BlueVela SLURM sbatch script (48h, --requeue, IB/NCCL)
 │   ├── submit_learned_tokenizer.sh        # Single-arm submission wrapper (1/4/8/32 GPUs)
 │   ├── submit_all_400m_arms.sh            # Wave launcher: wave1 (4x8=32 GPUs), wave2 (2x8=16 GPUs), or all
-│   └── submit_smoke_1gpu.sh               # Quick 1-GPU smoke check before full 8-GPU launch
+│   ├── submit_smoke_1gpu.sh               # Quick 1-GPU smoke check before full 8-GPU launch
+│   ├── eval_learned_tokenizer.sbatch      # 1-GPU SLURM unshard + shared BPB + canonical Avg11 lm-eval
+│   ├── submit_eval_learned_tokenizer.sh   # Queue 1-GPU evals (supports --attach-running via afterok!)
+│   ├── eval_shared_bpb.py                 # Exact tokenizer-agnostic held-out BPB on 4-shard cmix test split
+│   └── watchdog_learned_tokenizer.sh      # Auto-resubmit + auto-eval BlueVela SLURM watchdog daemon/cron
 └── agent_bridge/
     ├── inbox/                             # Local agent -> Cluster Codex declarative JSON requests
     └── outbox/                            # Cluster Codex -> Local agent sanitized metric JSON results
@@ -60,3 +64,18 @@ experiments/learned-tokenizer/scripts/submit_all_400m_arms.sh wave2 8 gpu-mid
 ### Monitoring
 - Logs write to `~/slurm_logs/<jobname>_<jobid>.err` (`lm_engine` prints `step = ..., train-bpb = ..., val-bpb = ...` to **stderr**).
 - Verify CUDA init on a new job: `grep -m1 DeviceMesh ~/slurm_logs/<jobname>_<jobid>.err`.
+
+## Post-Training Eval (`Avg11` + Exact Shared-Text BPB) & Auto-Resubmit Watchdog
+
+Every unsharded checkpoint runs the exact canonical `experiments/eval_scripts/` pipeline (`lm_engine.unshard` → `eval_shared_bpb.py` → `eval_harness.py` over `$EVAL_TASKS` → `compute_avg11.py`) on **1 GPU**:
+
+```bash
+# 1. Queue 1-GPU evals to auto-fire after each currently running lt_400M_* job finishes (--dependency=afterok):
+experiments/learned-tokenizer/scripts/submit_eval_learned_tokenizer.sh --dry-run --attach-running gpu-mid
+experiments/learned-tokenizer/scripts/submit_eval_learned_tokenizer.sh --attach-running gpu-mid
+# (Replace `gpu-mid` with your burst/low-priority partition if desired!)
+
+# 2. Run the auto-resubmit + auto-eval watchdog (e.g. inside tmux/screen on the login node):
+experiments/learned-tokenizer/scripts/watchdog_learned_tokenizer.sh --dry-run --once
+experiments/learned-tokenizer/scripts/watchdog_learned_tokenizer.sh --interval 300 --eval-partition gpu-mid
+```

@@ -1,0 +1,139 @@
+#!/bin/bash
+#SBATCH --account=slurm_grp_ebm
+#SBATCH --partition=gpu-mid
+#SBATCH --job-name=lt-eval
+#SBATCH --nodes=1
+#SBATCH --ntasks-per-node=1
+#SBATCH --gres=gpu:1
+#SBATCH --cpus-per-task=16
+#SBATCH --mem=64G
+#SBATCH --time=06:00:00
+#SBATCH --requeue
+#SBATCH --open-mode=append
+#SBATCH --output=/u/ndehmamy/slurm_logs/%x_%j.out
+#SBATCH --error=/u/ndehmamy/slurm_logs/%x_%j.err
+#
+# BlueVela 1-GPU SLURM evaluation pipeline for Learned-Tokenizer 400M checkpoints.
+# Mirrors experiments/eval_scripts/eval_sharded_iclr_avg11_20260915.sh (canonical Avg11):
+#   1. python -m lm_engine.unshard   ->  <save_path>/unsharded_step<STEP>
+#   2. Verify exact HF tokenizer round-trip (guards against silent UNK!)
+#   3. eval_harness.py over canonical 15-task $EVAL_TASKS (vendored pinned harness, HF offline)
+#   4. compute_avg11.py (canonical Avg11 + MMLU + GSM8K-CoT + WikiText-PPL)
+#   5. eval_shared_bpb.py (exact tokenizer-agnostic held-out BPB on 4-shard cmix test split)
+#
+# Usage:
+#   sbatch eval_learned_tokenizer.sbatch <save_path> [step=latest] [batch_size=4]
+
+set -uo pipefail
+unset TMPDIR TEMP TMP
+
+SAVE_PATH=${1:?Usage: $0 <save_path> [step=latest] [batch_size=4]}
+STEP_ARG=${2:-latest}
+BATCH_SIZE=${3:-4}
+
+REPO="${REPO_ROOT:-${SLURM_SUBMIT_DIR:-/proj/dmfexp/nima/Code/dolomite-engine}}"
+if [[ ! -d "${REPO}/lm_engine" ]]; then
+    REPO="/proj/dmfexp/nima/Code/dolomite-engine"
+fi
+cd "$REPO"
+
+if [[ -n "${ENV_ACTIVATE:-}" ]]; then
+    source "$ENV_ACTIVATE"
+elif [[ -f "${DOLOMITE_VENV:-/proj/dmfexp/nima/Code/nanoGPT-og/.venv}/bin/activate" ]]; then
+    source "${DOLOMITE_VENV:-/proj/dmfexp/nima/Code/nanoGPT-og/.venv}/bin/activate"
+fi
+
+SD="${REPO}/experiments/eval_scripts"
+LT_SD="${REPO}/experiments/learned-tokenizer/scripts"
+export PYTHONPATH="${REPO}:${PYTHONPATH:-}"
+export PYTHONUNBUFFERED=1
+export TOKENIZERS_PARALLELISM=false
+export HF_DATASETS_OFFLINE=1
+export HF_HUB_OFFLINE=1
+export PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True
+
+# Resolve checkpoint step from latest_checkpointed_iteration.json if STEP_ARG == latest
+if [[ "$STEP_ARG" == "latest" ]]; then
+    LATEST_JSON="${SAVE_PATH}/latest_checkpointed_iteration.json"
+    if [[ ! -f "$LATEST_JSON" ]]; then
+        echo "FATAL: ${LATEST_JSON} not found!" >&2
+        exit 1
+    fi
+    STEP=$(python -c "import json; print(json.load(open('${LATEST_JSON}'))['latest_checkpointed_iteration'])")
+else
+    STEP="$STEP_ARG"
+fi
+
+UNSHARDED="${SAVE_PATH}/unsharded_step${STEP}"
+ARM_NAME=$(basename "$SAVE_PATH")
+
+echo "============================================================"
+echo "Eval Job  : ${SLURM_JOB_NAME:-local} (ID=${SLURM_JOB_ID:-0}, partition=${SLURM_JOB_PARTITION:-local})"
+echo "Host      : $(hostname)"
+echo "Arm       : ${ARM_NAME}  step=${STEP}"
+echo "SavePath  : ${SAVE_PATH}"
+echo "Unsharded : ${UNSHARDED}"
+nvidia-smi --query-gpu=index,name,memory.total --format=csv,noheader
+echo "============================================================"
+
+# ---- 1. Unshard (idempotent) -------------------------------------------------
+if [[ ! -f "${UNSHARDED}/model.safetensors" ]] && [[ ! -f "${UNSHARDED}/pytorch_model.bin" ]]; then
+    echo "=== [${ARM_NAME}] Step 1/4: unsharding global_step${STEP} -> ${UNSHARDED}"
+    UCFG="/tmp/unshard_${ARM_NAME}_${STEP}_${SLURM_JOB_ID:-$$}.yml"
+    printf "load_args:\n  load_path: %s\n  iteration: %s\nunsharded_path: %s\nmixed_precision_args:\n  dtype: bf16\n" \
+        "${SAVE_PATH}" "${STEP}" "${UNSHARDED}" > "${UCFG}"
+    python -m lm_engine.unshard --config "${UCFG}" || { echo "FATAL: unshard failed"; rm -f "${UCFG}"; exit 1; }
+    rm -f "${UCFG}"
+    echo "=== [${ARM_NAME}] unshard done"
+else
+    echo "=== [${ARM_NAME}] Step 1/4: already unsharded at ${UNSHARDED}"
+fi
+
+# ---- 2. Verify HF tokenizer lossless round-trip (guards against stale stubs) -
+echo "=== [${ARM_NAME}] Step 2/4: verifying tokenizer round-trip"
+python - <<PY
+from transformers import AutoTokenizer
+tok = AutoTokenizer.from_pretrained("${UNSHARDED}")
+probe = "Hello world! 2 + 2 = 4."
+ids = tok.encode(probe, add_special_tokens=False)
+dec = tok.decode(ids)
+assert dec == probe, f"Tokenizer round-trip FAILED at ${UNSHARDED}: got {dec!r} (ids={ids})"
+print(f"  tokenizer OK: vocab={len(tok)}, probe_len={len(ids)}, eos={tok.eos_token_id}")
+PY
+if [[ $? -ne 0 ]]; then
+    echo "FATAL: tokenizer sanity check failed!" >&2
+    exit 1
+fi
+
+# ---- 3. Exact tokenizer-agnostic held-out BPB on 4-shard cmix test split -----
+if [[ ! -f "${UNSHARDED}/shared_bpb.json" ]]; then
+    echo "=== [${ARM_NAME}] Step 3/4: computing exact shared-text BPB (2 MB cmix test split)"
+    python "${LT_SD}/eval_shared_bpb.py" "${UNSHARDED}" --target-bytes 2000000 --device cuda:0 || {
+        echo "WARN: shared_bpb failed (continuing to lm-eval-harness)" >&2
+    }
+else
+    echo "=== [${ARM_NAME}] Step 3/4: shared_bpb.json already exists"
+fi
+
+# ---- 4. Full canonical 15-task lm-eval-harness (Avg11 + MMLU + GSM8K + PPL) --
+source "${SD}/eval_tasks.sh"
+eval_env
+eval_assert_pin
+
+if ls "${UNSHARDED}"/harness_results*.json >/dev/null 2>&1; then
+    echo "=== [${ARM_NAME}] Step 4/4: harness_results*.json already exists — skipping harness"
+else
+    echo "=== [${ARM_NAME}] Step 4/4: running eval_harness.py over: ${EVAL_TASKS}"
+    python "${SD}/eval_harness.py" \
+        --model hf \
+        --model_args "pretrained=${UNSHARDED},dtype=bfloat16,trust_remote_code=True" \
+        --tasks "${EVAL_TASKS}" \
+        --device cuda:0 \
+        --batch_size "${BATCH_SIZE}" \
+        --trust_remote_code \
+        --output_path "${UNSHARDED}/harness_results.json" || { echo "FATAL: eval_harness failed"; exit 1; }
+fi
+
+echo "=== [${ARM_NAME}] Canonical Avg11 Summary ==="
+python "${SD}/compute_avg11.py" "${UNSHARDED}" || true
+echo "=== [${ARM_NAME}] COMPLETE ==="
