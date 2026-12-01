@@ -179,8 +179,8 @@ class LearnedTokenizerModel(LearnedTokenizerPreTrainedModel, BaseModelMixin):
                 )
                 if i > 0 and config.use_unet_skips:
                     bos_p = nn.Parameter(torch.empty(1, 1, stage_dims[i]))
-                    mark_parameter_as_no_weight_decay(bos_p)
                     self.mid_skip_bos.append(bos_p)
+                    mark_parameter_as_no_weight_decay(self.mid_skip_bos[-1])
                     self.mid_skip_gates.append(
                         ParameterizedLinear(2 * stage_dims[i], stage_dims[i], bias=True, std=self.initializer_range)
                     )
