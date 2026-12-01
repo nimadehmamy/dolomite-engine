@@ -135,5 +135,14 @@ else
 fi
 
 echo "=== [${ARM_NAME}] Canonical Avg11 Summary ==="
-python "${SD}/compute_avg11.py" "${UNSHARDED}" || true
+RESULTS_MIRROR="${REPO}/experiments/learned-tokenizer/results/${ARM_NAME}/step${STEP}"
+mkdir -p "${RESULTS_MIRROR}"
+python "${SD}/compute_avg11.py" "${UNSHARDED}" | tee "${RESULTS_MIRROR}/avg11_summary.txt" || true
+
+# Mirror lightweight eval JSONs (NO model weights!) into git-trackable results/ folder
+cp -f "${UNSHARDED}/shared_bpb.json" "${RESULTS_MIRROR}/" 2>/dev/null || true
+for hf_json in "${UNSHARDED}"/harness_results*.json; do
+    [[ -f "$hf_json" ]] && cp -f "$hf_json" "${RESULTS_MIRROR}/"
+done
+echo "=== [${ARM_NAME}] Mirrored JSON results to ${RESULTS_MIRROR} ==="
 echo "=== [${ARM_NAME}] COMPLETE ==="

@@ -421,6 +421,28 @@ def main() -> None:
         ),
     )
 
+    # Dedicated clean 8-GPU 32B copy (preserves existing 4-GPU 16B checkpoint at lt_400M_compact4k_s2_hybrid)
+    write_yaml(
+        OUT_DIR / "lt_400M_compact4k_s2_hybrid_8g32B.yml",
+        *build_h100_config(
+            name="lt_400M_compact4k_s2_hybrid_8g32B",
+            comment=(
+                "Winner #2 (Full 8-GPU 32B Clean Run): Compact-4k Stride-2 Hybrid U-Net (394.99M, 22L, 6.65 B/latent = 1.40x KV compression).\n"
+                "Separate save_path & W&B run name so the completed 4-GPU 16B checkpoint is preserved.\n"
+                f"8x GPU: mbs=6 x ga=2 x 8192 pcs = 786,432 pcs/step (2.62 MB/step) x {steps_c4k_s2} steps = 152.0 GB UTF-8 (~32.0B cl100k-eq)."
+            ),
+            model_cfg=m_c4k_s2,
+            tokenizer_name="tokenizers/compact4k",
+            dataset_entry=retok_ds("compact4k", seq_len=8192, c4k_json="tokenizers/compact4k/compact4k_vocab.json"),
+            micro_batch_size=6,
+            grad_accum=2,
+            num_steps=steps_c4k_s2,
+            warmup_steps=2000,
+            decay_steps=max(2000, steps_c4k_s2 // 10),
+            token_milestones_b=c4k_milestones,
+        ),
+    )
+
     # --- 4b) Pyramid #1 (Continuous 4x Inference Speedup): Compact-4k 2-Stage Pyramid s=(2,2) (395.4M, 21L, 13.3 B/latent!) ---
     # 8 GPUs * mbs=3 * ga=2 * 16384 pcs (=4096 backbone latents! 2.8x KV-cache compression vs cl100k!) = 786,432 pcs/step = 2.62 MB/step
     sm, mlp = make_backbone_blocks(21)
@@ -466,6 +488,28 @@ def main() -> None:
                 "Pyramid #1 (Continuous 4x Latent Inference Speedup): Compact-4k 2-Stage Continuous Pyramid s=(2,2) (395.40M total: 2.10M emb + 40.94M pyramid + 352.36M 21L backbone).\n"
                 "~13.30 bytes/latent (2.80x KV-cache & backbone compression vs cl100k BPE)! 16,384 pcs -> 4,096 latents (~54.5 KB/seq!).\n"
                 f"8x GPU: mbs=3 x ga=2 x 16384 pcs = 786,432 pcs/step (2.62 MB/step) x {steps_c4k_s4} steps = 152.0 GB UTF-8 (~32B BPE tok)."
+            ),
+            model_cfg=m_c4k_s4_cont,
+            tokenizer_name="tokenizers/compact4k",
+            dataset_entry=retok_ds("compact4k", seq_len=16384, c4k_json="tokenizers/compact4k/compact4k_vocab.json"),
+            micro_batch_size=3,
+            grad_accum=2,
+            num_steps=steps_c4k_s4,
+            warmup_steps=2000,
+            decay_steps=max(2000, steps_c4k_s4 // 10),
+            token_milestones_b=c4k_milestones,
+        ),
+    )
+
+    # Dedicated clean 8-GPU 32B copy (preserves existing 4-GPU 16B checkpoint at lt_400M_compact4k_s4_pyramid)
+    write_yaml(
+        OUT_DIR / "lt_400M_compact4k_s4_pyramid_8g32B.yml",
+        *build_h100_config(
+            name="lt_400M_compact4k_s4_pyramid_8g32B",
+            comment=(
+                "Pyramid #1 (Full 8-GPU 32B Clean Run): Compact-4k 2-Stage Continuous Pyramid s=(2,2) (395.40M, 21L, 13.30 B/latent = 2.80x KV compression).\n"
+                "Separate save_path & W&B run name for exact 32B head-to-head vs 8-GPU FSQ-16k pyramid while preserving the 4-GPU 16B checkpoint.\n"
+                f"8x GPU: mbs=3 x ga=2 x 16384 pcs = 786,432 pcs/step (2.62 MB/step) x {steps_c4k_s4} steps = 152.0 GB UTF-8 (~32.0B cl100k-eq)."
             ),
             model_cfg=m_c4k_s4_cont,
             tokenizer_name="tokenizers/compact4k",

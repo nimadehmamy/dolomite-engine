@@ -82,16 +82,36 @@ if [[ "$NNODES" -gt 1 ]]; then
     fi
 fi
 
-# Belt-and-suspenders runtime auto-resume for --requeue if YAML lacks load_args
+# Belt-and-suspenders runtime auto-resume for --requeue if YAML lacks load_args,
+# plus optional AUTO_SCALE_GA=1 so running an 8-GPU YAML on 4/2/1 GPUs keeps exact 32B budget & batch size!
 SAVE_PATH=$(awk '/save_path:/ {print $2; exit}' "$CONFIG" | tr -d '"'\''')
 RUN_CONFIG="$CONFIG"
+TOTAL_GPUS=$((NNODES * GPUS_PER_NODE))
+if [[ "${AUTO_SCALE_GA:-0}" == "1" ]] && [[ "$TOTAL_GPUS" -gt 0 ]] && [[ "$TOTAL_GPUS" -lt 8 ]]; then
+    mkdir -p "${SAVE_PATH:-/tmp}"
+    SCALED_CFG="${SAVE_PATH:-/tmp}/runtime_ga_${TOTAL_GPUS}gpu_${SLURM_JOB_ID:-$$}.yml"
+    python - "$RUN_CONFIG" "$SCALED_CFG" "$TOTAL_GPUS" <<'PY'
+import sys, yaml
+src, dst, ngpu = sys.argv[1], sys.argv[2], int(sys.argv[3])
+cfg = yaml.safe_load(open(src))
+old_ga = int(cfg["training_parameters"]["gradient_accumulation_steps"])
+assert 8 % ngpu == 0, f"Cannot exact-scale 8-GPU GA to {ngpu} GPUs"
+new_ga = old_ga * (8 // ngpu)
+cfg["training_parameters"]["gradient_accumulation_steps"] = new_ga
+with open(dst, "w") as f:
+    yaml.safe_dump(cfg, f, sort_keys=False)
+print(f"AUTO_SCALE_GA: scaled gradient_accumulation_steps {old_ga} -> {new_ga} for {ngpu} GPUs (preserves exact 32B budget)")
+PY
+    RUN_CONFIG="$SCALED_CFG"
+fi
 if [[ -n "$SAVE_PATH" ]] && [[ -f "${SAVE_PATH}/latest_checkpointed_iteration.json" ]]; then
-    if grep -qE "^load_args:" "$CONFIG"; then
+    if grep -qE "^load_args:" "$RUN_CONFIG"; then
         echo "RESUME: config already specifies load_args; resuming from ${SAVE_PATH}"
     else
-        RUN_CONFIG="${SAVE_PATH}/runtime_resume_${SLURM_JOB_ID:-$$}.yml"
-        cp "$CONFIG" "$RUN_CONFIG"
-        printf "\nload_args:\n  load_path: %s\n" "$SAVE_PATH" >> "$RUN_CONFIG"
+        RESUME_CFG="${SAVE_PATH}/runtime_resume_${SLURM_JOB_ID:-$$}.yml"
+        cp "$RUN_CONFIG" "$RESUME_CFG"
+        printf "\nload_args:\n  load_path: %s\n" "$SAVE_PATH" >> "$RESUME_CFG"
+        RUN_CONFIG="$RESUME_CFG"
         echo "RESUME: injected load_path=${SAVE_PATH} into ${RUN_CONFIG}"
     fi
 fi

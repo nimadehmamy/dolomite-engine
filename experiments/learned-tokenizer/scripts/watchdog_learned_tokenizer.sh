@@ -49,6 +49,8 @@ DEFAULT_ARMS=(
     "configs/learned_tokenizer/lt_400M_compact4k_conv_s1.yml|8|gpu-mid||48:00:00"
     "configs/learned_tokenizer/lt_400M_compact4k_s2_hybrid.yml|4|gpu-mid||48:00:00"
     "configs/learned_tokenizer/lt_400M_compact4k_s4_pyramid.yml|4|gpu-mid||48:00:00"
+    "configs/learned_tokenizer/lt_400M_compact4k_s2_hybrid_8g32B.yml|8|gpu-mid||48:00:00"
+    "configs/learned_tokenizer/lt_400M_compact4k_s4_pyramid_8g32B.yml|8|gpu-mid||48:00:00"
     "configs/learned_tokenizer/lt_400M_compact4k_s4_fsq16k_pyramid.yml|8|gpu-mid||48:00:00"
     "configs/learned_tokenizer/lt_400M_byte_s4_hybrid_unet.yml|8|gpu-high|slurm_grp_ebm_high_1n|48:00:00"
 )

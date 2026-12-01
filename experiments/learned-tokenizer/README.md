@@ -14,9 +14,11 @@ experiments/learned-tokenizer/
 │   ├── pretrain_learned_tokenizer.sbatch  # Core BlueVela SLURM sbatch script (48h, --requeue, IB/NCCL)
 │   ├── submit_learned_tokenizer.sh        # Single-arm submission wrapper (1/4/8/32 GPUs)
 │   ├── submit_all_400m_arms.sh            # Wave launcher: wave1 (4x8=32 GPUs), wave2 (2x8=16 GPUs), or all
+│   ├── submit_32b_pyramids_8gpu.sh        # Full 8-GPU 32B s2_hybrid + s4_pyramid launcher + afterok evals
 │   ├── submit_smoke_1gpu.sh               # Quick 1-GPU smoke check before full 8-GPU launch
-│   ├── eval_learned_tokenizer.sbatch      # 1-GPU SLURM unshard + shared BPB + canonical Avg11 lm-eval
+│   ├── eval_learned_tokenizer.sbatch      # 1-GPU SLURM unshard + shared BPB + canonical Avg11 + git results mirror
 │   ├── submit_eval_learned_tokenizer.sh   # Queue 1-GPU evals (supports --attach-running via afterok!)
+│   ├── collect_results_for_git.sh         # Mirror all completed eval JSONs (no weights!) into results/ for git push
 │   ├── eval_shared_bpb.py                 # Exact tokenizer-agnostic held-out BPB on 4-shard cmix test split
 │   └── watchdog_learned_tokenizer.sh      # Auto-resubmit + auto-eval BlueVela SLURM watchdog daemon/cron
 └── agent_bridge/
