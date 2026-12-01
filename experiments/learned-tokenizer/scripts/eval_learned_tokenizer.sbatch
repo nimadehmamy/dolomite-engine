@@ -151,4 +151,9 @@ for hf_json in "${UNSHARDED}"/harness_results*.json; do
     [[ -f "$hf_json" ]] && cp -f "$hf_json" "${RESULTS_MIRROR}/"
 done
 echo "=== [${ARM_NAME}] Mirrored JSON results to ${RESULTS_MIRROR} ==="
+
+# Log eval metrics (Avg11, per-task, WT-PPL, shared BPB) to the SAME W&B training run (non-fatal)
+python "${LT_SD}/log_eval_to_wandb.py" "${UNSHARDED}" \
+    --save-path "${SAVE_PATH}" --step "${STEP}" --arm "${ARM_NAME}" || \
+    echo "WARN: log_eval_to_wandb.py skipped/failed (eval JSONs still saved locally)"
 echo "=== [${ARM_NAME}] COMPLETE ==="

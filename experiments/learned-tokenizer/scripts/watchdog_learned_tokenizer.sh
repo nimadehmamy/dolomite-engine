@@ -128,6 +128,11 @@ check_once() {
         fi
     done
 
+    # Auto-collect, log evals to W&B, and push any newly landed eval JSONs (serialized on login node -> zero git race!)
+    if [[ "$DRY_RUN" -eq 0 ]] && [[ "$AUTO_EVAL" -eq 1 ]]; then
+        "${SCRIPT_DIR}/collect_results_for_git.sh" >> "$LOG_FILE" 2>&1 || log "  [WARN] collect_results_for_git.sh failed"
+    fi
+
     [[ "$all_done" -eq 1 ]] && return 0 || return 1
 }
 
