@@ -1,0 +1,18 @@
+== Avg11 aggregate from /u/ndehmamy/Code/dolomite-engine/experiments/learned-tokenizer/results/lt_400M_compact4k_s2_hybrid/step58111/harness_results_2026-12-01T12-56-41.719904.json ==
+  Avg11      = 43.23   (11-task mean, paper tab:scaling recipe)
+  MMLU       = 25.84   (separate, acc)
+  GSM8K-CoT  = 0.91   (separate, flexible-extract)
+  WikiText   = 130.31 word-PPL
+
+  task             metric      value
+  arc_challenge    acc_norm    26.19
+  arc_easy         acc_norm    41.29
+  hellaswag        acc_norm    34.65
+  openbookqa       acc_norm    29.20
+  piqa             acc_norm    58.92
+  sciq             acc_norm    72.10
+  boolq            acc         48.75
+  copa             acc         57.00
+  winogrande       acc         53.67
+  race             acc         27.18
+  lambada_openai   acc         26.59

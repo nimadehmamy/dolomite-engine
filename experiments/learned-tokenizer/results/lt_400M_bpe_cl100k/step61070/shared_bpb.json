@@ -1,0 +1,27 @@
+{
+  "checkpoint": "/proj/dmfexp/nima/checkpoints/learned_tokenizer_32B/lt_400M_bpe_cl100k/unsharded_step61070",
+  "model_type": "gpt_base",
+  "vocab_size": 100352,
+  "total_stride": 1,
+  "seq_len": 4096,
+  "overall_bpb": 0.7743757713848395,
+  "total_bytes": 2009832,
+  "total_tokens": 455695,
+  "bytes_per_token": 4.410476305423583,
+  "eval_seconds": 27.498677341733128,
+  "throughput_kb_per_sec": 71.37530791422049,
+  "per_domain": {
+    "math": {
+      "bpb": 0.43449769639423325,
+      "bytes": 602318,
+      "tokens": 153196,
+      "bytes_per_token": 3.9316822893548133
+    },
+    "web": {
+      "bpb": 0.919819924957871,
+      "bytes": 1407514,
+      "tokens": 302499,
+      "bytes_per_token": 4.652954224642065
+    }
+  }
+}
