@@ -89,16 +89,18 @@ else
     echo "=== [${ARM_NAME}] Step 1/4: already unsharded at ${UNSHARDED}"
 fi
 
-# ---- 2. Verify HF tokenizer lossless round-trip (guards against stale stubs) -
+# ---- 2. Verify exact training-matched HF tokenizer lossless round-trip -------
 echo "=== [${ARM_NAME}] Step 2/4: verifying tokenizer round-trip"
 python - <<PY
-from transformers import AutoTokenizer
-tok = AutoTokenizer.from_pretrained("${UNSHARDED}")
+import sys
+sys.path.insert(0, "${LT_SD}")
+from exact_compact4k_tokenizer import load_eval_tokenizer
+tok = load_eval_tokenizer("${UNSHARDED}")
 probe = "Hello world! 2 + 2 = 4."
 ids = tok.encode(probe, add_special_tokens=False)
 dec = tok.decode(ids)
 assert dec == probe, f"Tokenizer round-trip FAILED at ${UNSHARDED}: got {dec!r} (ids={ids})"
-print(f"  tokenizer OK: vocab={len(tok)}, probe_len={len(ids)}, eos={tok.eos_token_id}")
+print(f"  tokenizer OK ({type(tok).__name__}): vocab={len(tok)}, probe_len={len(ids)}, eos={tok.eos_token_id}")
 PY
 if [[ $? -ne 0 ]]; then
     echo "FATAL: tokenizer sanity check failed!" >&2
@@ -106,7 +108,7 @@ if [[ $? -ne 0 ]]; then
 fi
 
 # ---- 3. Exact tokenizer-agnostic held-out BPB on 4-shard cmix test split -----
-if [[ ! -f "${UNSHARDED}/shared_bpb.json" ]]; then
+if [[ "${FORCE_REEVAL:-0}" == "1" ]] || [[ ! -f "${UNSHARDED}/shared_bpb.json" ]]; then
     echo "=== [${ARM_NAME}] Step 3/4: computing exact shared-text BPB (2 MB cmix test split)"
     python "${LT_SD}/eval_shared_bpb.py" "${UNSHARDED}" --target-bytes 2000000 --device cuda:0 || {
         echo "WARN: shared_bpb failed (continuing to lm-eval-harness)" >&2
@@ -120,18 +122,22 @@ source "${SD}/eval_tasks.sh"
 eval_env
 eval_assert_pin
 
+if [[ "${FORCE_REEVAL:-0}" == "1" ]]; then
+    rm -f "${UNSHARDED}"/harness_results*.json
+fi
+
 if ls "${UNSHARDED}"/harness_results*.json >/dev/null 2>&1; then
     echo "=== [${ARM_NAME}] Step 4/4: harness_results*.json already exists — skipping harness"
 else
-    echo "=== [${ARM_NAME}] Step 4/4: running eval_harness.py over: ${EVAL_TASKS}"
-    python "${SD}/eval_harness.py" \
+    echo "=== [${ARM_NAME}] Step 4/4: running eval_harness_lt.py over: ${EVAL_TASKS}"
+    python "${LT_SD}/eval_harness_lt.py" \
         --model hf \
         --model_args "pretrained=${UNSHARDED},dtype=bfloat16,trust_remote_code=True" \
         --tasks "${EVAL_TASKS}" \
         --device cuda:0 \
         --batch_size "${BATCH_SIZE}" \
         --trust_remote_code \
-        --output_path "${UNSHARDED}/harness_results.json" || { echo "FATAL: eval_harness failed"; exit 1; }
+        --output_path "${UNSHARDED}/harness_results.json" || { echo "FATAL: eval_harness_lt failed"; exit 1; }
 fi
 
 echo "=== [${ARM_NAME}] Canonical Avg11 Summary ==="

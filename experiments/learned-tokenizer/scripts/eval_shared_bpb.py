@@ -16,6 +16,7 @@ from __future__ import annotations
 import argparse
 import json
 import math
+import sys
 import time
 from pathlib import Path
 
@@ -24,6 +25,9 @@ import torch.nn.functional as F
 from transformers import AutoModelForCausalLM, AutoTokenizer
 
 import lm_engine.hf_models  # noqa: F401  (registers learned_tokenizer & gpt_base)
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from exact_compact4k_tokenizer import load_eval_tokenizer  # noqa: E402
 
 
 DEFAULT_CMIX_ROOT = "/proj/dmfexp/datasets-shared/granite-4-cmix-FULL"
@@ -84,8 +88,9 @@ def evaluate_bpb(
     docs: list[tuple[str, str]],
     max_seq_len: int | None = None,
     device: str = "cuda:0",
+    source_tokenizer: str | None = None,
 ) -> dict:
-    tok = AutoTokenizer.from_pretrained(ckpt_dir)
+    tok = load_eval_tokenizer(ckpt_dir, source_tokenizer=source_tokenizer)
     # Sanity check: ensure tokenizer round-trips real text (never silent UNK!)
     probe = "Hello world! 2 + 2 = 4."
     assert tok.decode(tok.encode(probe, add_special_tokens=False)) == probe, (
@@ -177,7 +182,13 @@ def main() -> None:
     args = parser.parse_args()
 
     docs = load_heldout_docs(args.text_file, args.source_tokenizer, args.target_bytes)
-    res = evaluate_bpb(args.checkpoint, docs, max_seq_len=args.max_seq_len, device=args.device)
+    res = evaluate_bpb(
+        args.checkpoint,
+        docs,
+        max_seq_len=args.max_seq_len,
+        device=args.device,
+        source_tokenizer=args.source_tokenizer,
+    )
 
     out_path = args.output or (args.checkpoint / "shared_bpb.json")
     out_path.write_text(json.dumps(res, indent=2) + "\n")
