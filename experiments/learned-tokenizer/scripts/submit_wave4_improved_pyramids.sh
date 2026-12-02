@@ -10,14 +10,22 @@
 #   contrastive (1 arm):
 #     - lt_400M_compact4k_s4_fsq16k_contrastive_heavydec_32B.yml
 #
-#   crossattn (2 arms — Flash-GQA Direct Global Cross-Attention Pyramids):
+#   crossattn (2 arms — Compact-4k Flash-GQA Direct Global Cross-Attention Pyramids):
 #     - lt_400M_compact4k_s2_crossattn_32B.yml                 (397.95M, 21L d=1024 + 4L s=1 W=64/conv Global Cross-Attn, s=2)
 #     - lt_400M_compact4k_s4_crossattn_32B.yml                 (405.83M, 21L d=1024 + 4L s=1 W=64/conv Global Cross-Attn, s=4)
 #
-#   all (5 arms — pyramids + crossattn + factorized cl100k paper control)
+#   crossattn_ext (3 arms — cl100k s=2 & Pure-Byte s=4/s=8 Flash-GQA Cross-Attention):
+#     - lt_400M_bpe_cl100k_s2_crossattn_32B.yml                (396.90M, 18L d=1024 + 4L Cross-Attn, 2.00x KV vs BPE, ~5 MB/s)
+#     - lt_400M_byte_s4_crossattn_32B.yml                      (403.86M, V=256 zero-tok, 21L d=1024 + 4L Cross-Attn, s=4)
+#     - lt_400M_byte_s8_crossattn_32B.yml                      (396.01M, V=256 zero-tok, 20L d=1024 + 4L Cross-Attn, 1.81x KV vs BPE)
+#
+#   bpe_crossattn (1 arm):  lt_400M_bpe_cl100k_s2_crossattn_32B.yml
+#   byte_crossattn (2 arms): lt_400M_byte_s4_crossattn_32B.yml + lt_400M_byte_s8_crossattn_32B.yml
+#
+#   all (8 arms — pyramids + crossattn + crossattn_ext + factorized cl100k paper control)
 #
 # Usage:
-#   experiments/learned-tokenizer/scripts/submit_wave4_improved_pyramids.sh [--dry-run] [group=crossattn|pyramids|contrastive|all] [gpus=8] [partition=gpu-mid] [qos=""] [eval_partition=gpu-low] [eval_qos=burst]
+#   experiments/learned-tokenizer/scripts/submit_wave4_improved_pyramids.sh [--dry-run] [group=crossattn_ext|bpe_crossattn|byte_crossattn|crossattn|pyramids|contrastive|all] [gpus=8] [partition=gpu-mid] [qos=""] [eval_partition=gpu-low] [eval_qos=burst]
 
 set -euo pipefail
 
@@ -54,19 +62,37 @@ CROSSATTN_CONFIGS=(
     "configs/learned_tokenizer/lt_400M_compact4k_s4_crossattn_32B.yml"
 )
 
+BPE_CROSSATTN_CONFIGS=(
+    "configs/learned_tokenizer/lt_400M_bpe_cl100k_s2_crossattn_32B.yml"
+)
+
+BYTE_CROSSATTN_CONFIGS=(
+    "configs/learned_tokenizer/lt_400M_byte_s4_crossattn_32B.yml"
+    "configs/learned_tokenizer/lt_400M_byte_s8_crossattn_32B.yml"
+)
+
+CROSSATTN_EXT_CONFIGS=(
+    "${BPE_CROSSATTN_CONFIGS[@]}"
+    "${BYTE_CROSSATTN_CONFIGS[@]}"
+)
+
 ALL_CONFIGS=(
     "${PYRAMID_CONFIGS[@]}"
     "${CROSSATTN_CONFIGS[@]}"
+    "${CROSSATTN_EXT_CONFIGS[@]}"
     "configs/learned_tokenizer/lt_400M_bpe_cl100k_factorized_32B.yml"
 )
 
 case "$GROUP" in
-    contrastive) CONFIGS=("${CONTRASTIVE_CONFIGS[@]}") ;;
-    pyramids)    CONFIGS=("${PYRAMID_CONFIGS[@]}") ;;
-    crossattn)   CONFIGS=("${CROSSATTN_CONFIGS[@]}") ;;
-    all)         CONFIGS=("${ALL_CONFIGS[@]}") ;;
+    contrastive)    CONFIGS=("${CONTRASTIVE_CONFIGS[@]}") ;;
+    pyramids)       CONFIGS=("${PYRAMID_CONFIGS[@]}") ;;
+    crossattn)      CONFIGS=("${CROSSATTN_CONFIGS[@]}") ;;
+    bpe_crossattn)  CONFIGS=("${BPE_CROSSATTN_CONFIGS[@]}") ;;
+    byte_crossattn) CONFIGS=("${BYTE_CROSSATTN_CONFIGS[@]}") ;;
+    crossattn_ext)  CONFIGS=("${CROSSATTN_EXT_CONFIGS[@]}") ;;
+    all)            CONFIGS=("${ALL_CONFIGS[@]}") ;;
     *)
-        echo "ERROR: unknown group '$GROUP' (expected: crossattn, contrastive, pyramids, or all)" >&2
+        echo "ERROR: unknown group '$GROUP' (expected: crossattn_ext, bpe_crossattn, byte_crossattn, crossattn, contrastive, pyramids, or all)" >&2
         exit 1
         ;;
 esac

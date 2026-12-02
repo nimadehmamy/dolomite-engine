@@ -263,6 +263,14 @@ def main() -> None:
             },
         ),
         (
+            "pure_byte_s8_crossattn",
+            {
+                **_make_config(256, 32, 64, 2, strides=[2, 2, 2], block_type="hybrid", local_window_size=4, dec_post_layers=4),
+                "stage_dims": [32, 32, 32, 64],
+                "use_global_cross_attn": True,
+            },
+        ),
+        (
             "compact4k_no_unet_s4",
             {
                 **_make_config(256, 32, 64, 2, strides=[2, 2], block_type="conv", dec_post_layers=2),
@@ -274,6 +282,51 @@ def main() -> None:
     for name, cfg_dict in cases:
         verify_exact_causality(name, cfg_dict, seq_len=24)
         verify_kv_cache_equivalence(name, cfg_dict)
+
+    # Verify exact parameter counts on the new Wave 4 Cross-Attention 400M YAML configs (meta device = instant)
+    from pathlib import Path
+    import yaml
+
+    cfg_dir = Path(__file__).resolve().parents[3] / "configs" / "learned_tokenizer"
+    for yml_name in [
+        "lt_400M_compact4k_s2_crossattn_32B.yml",
+        "lt_400M_compact4k_s4_crossattn_32B.yml",
+        "lt_400M_bpe_cl100k_s2_crossattn_32B.yml",
+        "lt_400M_byte_s4_crossattn_32B.yml",
+        "lt_400M_byte_s8_crossattn_32B.yml",
+    ]:
+        yml_path = cfg_dir / yml_name
+        if not yml_path.exists():
+            continue
+        raw = yaml.safe_load(yml_path.read_text())
+        pcfg = raw["model_args"]["pretrained_config"]
+        cfg = AutoConfig.for_model(**pcfg)
+        with torch.device("meta"):
+            m = AutoModelForCausalLM.from_config(cfg)
+        n_tot = sum(p.numel() for p in m.parameters())
+        n_emb = m.transformer.wte.weight.numel()
+        n_bb = sum(p.numel() for p in m.transformer.h.parameters())
+        n_dec = sum(p.numel() for p in m.transformer.dec_post.parameters())
+        print(
+            f"PARAM CHECK {yml_name:44s} | total={n_tot/1e6:6.2f}M | "
+            f"emb={n_emb/1e6:5.2f}M | bb={n_bb/1e6:6.2f}M ({cfg.num_layers}L) | dec_post={n_dec/1e6:5.2f}M"
+        )
+
+    # Quick CUDA bf16 Flash-GQA check for S=8 (H*S = 8*8 = 64 query heads over 8 KV heads)
+    if torch.cuda.is_available():
+        cuda_cfg = AutoConfig.for_model(
+            **_make_config(256, 64, 128, 2, strides=[2, 2, 2], block_type="hybrid", local_window_size=16, dec_post_layers=4),
+            stage_dims=[64, 64, 64, 128],
+            use_global_cross_attn=True,
+        )
+        cuda_cfg.local_n_heads = 8
+        m_cuda = AutoModelForCausalLM.from_config(cuda_cfg).to(device="cuda", dtype=torch.bfloat16).train()
+        toks = torch.randint(0, 256, (2, 129), device="cuda")
+        out = m_cuda(input_ids=toks[:, :-1])
+        loss = F.cross_entropy(out.logits.reshape(-1, 256), toks[:, 1:].reshape(-1))
+        loss.backward()
+        assert torch.isfinite(loss) and all(p.grad is not None and torch.isfinite(p.grad).all() for p in m_cuda.parameters())
+        print(f"PASS CUDA BF16 Flash-GQA S=8 (8:1 GQA, 64 Q / 8 KV heads) | loss={loss.item():.4f}")
 
     print("ALL LEARNED_TOKENIZER CAUSALITY, BACKWARD, AND KV-CACHE GENERATION TESTS PASSED!")
 

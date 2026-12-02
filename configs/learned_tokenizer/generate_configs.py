@@ -986,6 +986,107 @@ def main() -> None:
         ),
     )
 
+    # --- W4-5) Flash-GQA Cross-Attention on cl100k BPE s=2 (18L d=1024 + 4L s=1 W=64/conv Cross-Attn, 2.00x KV compression, ~5 MB/s!) ---
+    sm18, mlp18 = make_backbone_blocks(18)
+    m_cl100k_s2_xattn = dict(
+        m_cl100k_s2_hd,
+        num_layers=18,
+        stage_dims=[512, 1024],
+        stage_post_layers=1,
+        dec_post_layers=4,
+        local_window_size=64,
+        use_global_cross_attn=True,
+        sequence_mixer_blocks=sm18,
+        mlp_blocks=mlp18,
+    )
+    write_yaml(
+        OUT_DIR / "lt_400M_bpe_cl100k_s2_crossattn_32B.yml",
+        *build_h100_config(
+            name="lt_400M_bpe_cl100k_s2_crossattn_32B",
+            comment=(
+                "Wave 4 Flash-GQA Cross-Attention on cl100k BPE s=2: 18L d=1024 global backbone + 4L s=1 W=64/conv Direct Global Cross-Attn (~397M total).\n"
+                "Upgrades bpe_cl100k_s2_heavydec (49.82 Avg11 / 27.33 MMLU / 5.38% GSM-CoT @ 4.82 MB/s) with direct Flash-GQA global cross-attention at 2.00x KV compression!\n"
+                f"8x GPU: mbs=2 x ga=4 x 8192 tok = 524,288 tok/step x {steps_cl100k} steps = 152.0 GB UTF-8 (32B cl100k, WSD 28B pre-decay milestone)."
+            ),
+            model_cfg=m_cl100k_s2_xattn,
+            tokenizer_name=granite_tok,
+            dataset_entry=native_megatron_ds("lt_400M_bpe_cl100k_s2_crossattn_32B", seq_len=8192),
+            micro_batch_size=2,
+            grad_accum=4,
+            num_steps=steps_cl100k,
+            warmup_steps=2000,
+            decay_steps=max(2000, steps_cl100k // 10),
+            token_milestones_b=cl100k_ms_wsd,
+        ),
+    )
+
+    # --- W4-6) Flash-GQA Cross-Attention Pure UTF-8 Byte s=(2,2)=4 (V=256, 21L d=1024 + 4L Cross-Attn, ~404M) ---
+    m_byte_s4_xattn = dict(
+        m_byte_s4,
+        num_layers=21,
+        stage_dims=[512, 512, 1024],
+        stage_post_layers=1,
+        dec_post_layers=4,
+        local_window_size=64,
+        use_global_cross_attn=True,
+        sequence_mixer_blocks=sm21,
+        mlp_blocks=mlp21,
+    )
+    write_yaml(
+        OUT_DIR / "lt_400M_byte_s4_crossattn_32B.yml",
+        *build_h100_config(
+            name="lt_400M_byte_s4_crossattn_32B",
+            comment=(
+                "Wave 4 Flash-GQA Cross-Attention Pure-Byte s=(2,2)=4: V=256 (ZERO tokenizer), stage_dims=[512,512,1024], 21L d=1024 backbone + 4L s=1 W=64/conv Cross-Attn (~404M).\n"
+                "Upgrades byte_s4_hybrid_unet (50.74 Avg11 / 27.37 MMLU / 5.23% GSM-CoT) with direct Flash-GQA global cross-attention!\n"
+                f"8x GPU: mbs=4 x ga=4 x 16384 bytes = 2.10 MB/step x {steps_byte_s4} steps = 152.0 GB UTF-8 (32B cl100k-eq, WSD 28B pre-decay milestone)."
+            ),
+            model_cfg=m_byte_s4_xattn,
+            tokenizer_name="tokenizers/utf8_bytes",
+            dataset_entry=retok_ds("bytes", seq_len=16384),
+            micro_batch_size=4,
+            grad_accum=4,
+            num_steps=steps_byte_s4,
+            warmup_steps=2000,
+            decay_steps=max(2000, steps_byte_s4 // 10),
+            token_milestones_b=byte_s8_ms_wsd,
+        ),
+    )
+
+    # --- W4-7) Flash-GQA Cross-Attention Pure UTF-8 Byte s=(2,2,2)=8 (V=256, 20L d=1024 + 4L Cross-Attn, 1.81x KV compression!) ---
+    sm20, mlp20 = make_backbone_blocks(20)
+    m_byte_s8_xattn = dict(
+        m_byte_s8_hd,
+        num_layers=20,
+        stage_dims=[512, 512, 512, 1024],
+        stage_post_layers=1,
+        dec_post_layers=4,
+        local_window_size=64,
+        use_global_cross_attn=True,
+        sequence_mixer_blocks=sm20,
+        mlp_blocks=mlp20,
+    )
+    write_yaml(
+        OUT_DIR / "lt_400M_byte_s8_crossattn_32B.yml",
+        *build_h100_config(
+            name="lt_400M_byte_s8_crossattn_32B",
+            comment=(
+                "Wave 4 Flash-GQA Cross-Attention Pure-Byte s=(2,2,2)=8: V=256 (ZERO tokenizer), stage_dims=[512,512,512,1024], 20L d=1024 backbone + 4L s=1 W=64/conv Cross-Attn (~402M).\n"
+                "32,768 raw bytes -> 4,096 backbone latents (8.00 B/latent = 1.81x SMALLER KV cache than cl100k BPE at BPE speed!) + direct Flash-GQA global cross-attention.\n"
+                f"8x GPU: mbs=2 x ga=4 x 32768 bytes = 2.10 MB/step x {steps_byte_s8} steps = 152.0 GB UTF-8 (32B cl100k-eq, WSD 28B pre-decay milestone)."
+            ),
+            model_cfg=m_byte_s8_xattn,
+            tokenizer_name="tokenizers/utf8_bytes",
+            dataset_entry=retok_ds("bytes", seq_len=32768),
+            micro_batch_size=2,
+            grad_accum=4,
+            num_steps=steps_byte_s8,
+            warmup_steps=2000,
+            decay_steps=max(2000, steps_byte_s8 // 10),
+            token_milestones_b=byte_s8_ms_wsd,
+        ),
+    )
+
     # --- 6) Local 4090 Smoke-Test Config (10 steps, FlatMemmapDataset, NO W&B, fast verify) ---
     sm6, mlp6 = make_backbone_blocks(6, hidden_size=512, intermediate_size=1536, num_heads=8)
     smoke_cfg = {
