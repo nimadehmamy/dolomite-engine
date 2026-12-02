@@ -1,0 +1,18 @@
+== Avg11 aggregate from /proj/dmfexp/nima/checkpoints/learned_tokenizer_32B/lt_400M_compact4k_conv_s1/unsharded_step58111/harness_results_2026-12-01T21-27-31.613751.json ==
+  Avg11      = 52.44   (11-task mean, paper tab:scaling recipe)
+  MMLU       = 28.39   (separate, acc)
+  GSM8K-CoT  = 0.00   (separate, flexible-extract)
+  WikiText   = 23.71 word-PPL
+
+  task             metric      value
+  arc_challenge    acc_norm    31.31
+  arc_easy         acc_norm    59.13
+  hellaswag        acc_norm    47.68
+  openbookqa       acc_norm    34.00
+  piqa             acc_norm    69.70
+  sciq             acc_norm    85.30
+  boolq            acc         55.47
+  copa             acc         67.00
+  winogrande       acc         54.06
+  race             acc         31.58
+  lambada_openai   acc         41.63

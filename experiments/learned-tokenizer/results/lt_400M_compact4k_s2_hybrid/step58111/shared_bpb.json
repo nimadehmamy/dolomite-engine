@@ -4,24 +4,24 @@
   "vocab_size": 4096,
   "total_stride": 2,
   "seq_len": 8192,
-  "overall_bpb": 1.1768844913038212,
-  "total_bytes": 2011236,
-  "total_tokens": 662022,
-  "bytes_per_token": 3.0380198845355593,
-  "eval_seconds": 36.66027818294242,
-  "throughput_kb_per_sec": 53.57563427229722,
+  "overall_bpb": 0.8365710091216478,
+  "total_bytes": 2011225,
+  "total_tokens": 668228,
+  "bytes_per_token": 3.0097885751569824,
+  "eval_seconds": 37.29907049797475,
+  "throughput_kb_per_sec": 52.65779784429601,
   "per_domain": {
     "math": {
-      "bpb": 0.9413427319840971,
+      "bpb": 0.4730643799484012,
       "bytes": 602648,
-      "tokens": 230057,
-      "bytes_per_token": 2.619559500471622
+      "tokens": 232625,
+      "bytes_per_token": 2.590641590542719
     },
     "web": {
-      "bpb": 1.2776582946945314,
-      "bytes": 1408588,
-      "tokens": 431965,
-      "bytes_per_token": 3.2608845624066767
+      "bpb": 0.9920943089185342,
+      "bytes": 1408577,
+      "tokens": 435603,
+      "bytes_per_token": 3.233625571908366
     }
   }
 }
