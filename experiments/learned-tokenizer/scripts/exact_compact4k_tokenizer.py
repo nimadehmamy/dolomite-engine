@@ -119,7 +119,9 @@ class ExactLUTCompact4kTokenizer(PreTrainedTokenizer):
         chunks: list[bytes] = []
         for t in tokens:
             cid = self._tok_to_id.get(t, self._eod_id)
-            if cid != self._eod_id:
+            if cid == self._eod_id:
+                chunks.append(b"<|endoftext|>")
+            else:
                 chunks.append(self._cid_to_bytes[cid])
         return b"".join(chunks).decode("utf-8", errors="replace")
 
