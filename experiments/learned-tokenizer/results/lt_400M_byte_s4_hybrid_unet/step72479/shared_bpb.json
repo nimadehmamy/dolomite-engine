@@ -1,0 +1,27 @@
+{
+  "checkpoint": "/proj/dmfexp/nima/checkpoints/learned_tokenizer_32B/lt_400M_byte_s4_hybrid_unet/unsharded_step72479",
+  "model_type": "learned_tokenizer",
+  "vocab_size": 256,
+  "total_stride": 4,
+  "seq_len": 16384,
+  "overall_bpb": 0.7700093976471413,
+  "total_bytes": 2011621,
+  "total_tokens": 2011619,
+  "bytes_per_token": 1.0000009942240553,
+  "eval_seconds": 49.897020912729204,
+  "throughput_kb_per_sec": 39.37055954198949,
+  "per_domain": {
+    "math": {
+      "bpb": 0.4190268102093123,
+      "bytes": 602728,
+      "tokens": 602728,
+      "bytes_per_token": 1.0
+    },
+    "web": {
+      "bpb": 0.9201606390552736,
+      "bytes": 1408893,
+      "tokens": 1408891,
+      "bytes_per_token": 1.0000014195562326
+    }
+  }
+}
