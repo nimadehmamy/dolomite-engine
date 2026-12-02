@@ -841,6 +841,84 @@ def main() -> None:
         ),
     )
 
+    # =========================================================================
+    # WAVE 4: Improved Slim-Width (512->512->768) & Pure-Discrete Contrastive FSQ-16k Pyramids
+    # Incorporates P6000 + 135M FineWeb-Edu dim-growth findings (512->512->768 beats 512->768->1024
+    # & 512->768->768 while cutting backbone KV width 25% and freeing +14M backbone params) AND
+    # 4090 anti-collapse sweep (pure-discrete fsq_alpha=0.0 + contrastive_weight=0.2, -0.062 BPB!).
+    # =========================================================================
+
+    # --- W4-1) Pure-Discrete Contrastive FSQ-16k Heavy-Decoder Slim-768 Pyramid (36L d=768, 397.65M) ---
+    sm36, mlp36 = make_backbone_blocks(36, hidden_size=768, intermediate_size=3072, num_heads=12)
+    m_c4k_s4_fsq_con_hd = dict(
+        m_c4k_s4_fsq,
+        hidden_size=768,
+        num_layers=36,
+        stage_dims=[512, 512, 768],
+        stage_post_layers=1,
+        dec_post_layers=6,
+        fsq_levels=[8, 8, 8, 8, 4],
+        fsq_alpha=0.0,
+        fsq_contrastive_weight=0.2,
+        fsq_contrastive_temp=0.5,
+        fsq_contrastive_max_samples=256,
+        sequence_mixer_blocks=sm36,
+        mlp_blocks=mlp36,
+    )
+    write_yaml(
+        OUT_DIR / "lt_400M_compact4k_s4_fsq16k_contrastive_heavydec_32B.yml",
+        *build_h100_config(
+            name="lt_400M_compact4k_s4_fsq16k_contrastive_heavydec_32B",
+            comment=(
+                "Wave 4 Pure-Discrete Contrastive FSQ-16k Heavy-Decoder Pyramid: Compact-4k s=(2,2), stage_dims=[512,512,768], 36L d=768 backbone (397.65M total: 2.10M emb + 55.76M U-Net/FSQ + 339.79M bb).\n"
+                "100% pure discrete FSQ-16k (fsq_alpha=0.0) stabilized by Wang & Isola hyperspherical contrastive uniformity (fsq_contrastive_weight=0.2) + dec_post=6 heavy decoder.\n"
+                f"8x GPU: mbs=3 x ga=2 x 16384 pcs = 786,432 pcs/step x {steps_c4k_s4} steps = 152.0 GB UTF-8 (32B cl100k-eq, WSD 28B pre-decay milestone)."
+            ),
+            model_cfg=m_c4k_s4_fsq_con_hd,
+            tokenizer_name="tokenizers/compact4k",
+            dataset_entry=retok_ds("compact4k", seq_len=16384, c4k_json="tokenizers/compact4k/compact4k_vocab.json"),
+            micro_batch_size=3,
+            grad_accum=2,
+            num_steps=steps_c4k_s4,
+            warmup_steps=2000,
+            decay_steps=max(2000, steps_c4k_s4 // 10),
+            token_milestones_b=c4k_ms_wsd,
+        ),
+    )
+
+    # --- W4-2) Continuous Slim-768 Heavy-Decoder Pyramid (37L d=768, 401.18M — matched twin of W4-1) ---
+    sm37, mlp37 = make_backbone_blocks(37, hidden_size=768, intermediate_size=3072, num_heads=12)
+    m_c4k_s4_slim768_hd = dict(
+        m_c4k_s4_cont,
+        hidden_size=768,
+        num_layers=37,
+        stage_dims=[512, 512, 768],
+        stage_post_layers=2,
+        dec_post_layers=6,
+        sequence_mixer_blocks=sm37,
+        mlp_blocks=mlp37,
+    )
+    write_yaml(
+        OUT_DIR / "lt_400M_compact4k_s4_slim768_heavydec_32B.yml",
+        *build_h100_config(
+            name="lt_400M_compact4k_s4_slim768_heavydec_32B",
+            comment=(
+                "Wave 4 Slim-768 Continuous Heavy-Decoder Pyramid: Compact-4k s=(2,2), stage_dims=[512,512,768], 37L d=768 backbone (401.18M total: 2.10M emb + 49.85M U-Net + 349.23M bb).\n"
+                "Tests our 135M FineWeb-Edu winning slim dim-growth profile (512->512->768, +14M more backbone params than 512->768->1024) head-to-head against s4_heavydec and pure-discrete contrastive FSQ.\n"
+                f"8x GPU: mbs=3 x ga=2 x 16384 pcs = 786,432 pcs/step x {steps_c4k_s4} steps = 152.0 GB UTF-8 (32B cl100k-eq, WSD 28B pre-decay milestone)."
+            ),
+            model_cfg=m_c4k_s4_slim768_hd,
+            tokenizer_name="tokenizers/compact4k",
+            dataset_entry=retok_ds("compact4k", seq_len=16384, c4k_json="tokenizers/compact4k/compact4k_vocab.json"),
+            micro_batch_size=3,
+            grad_accum=2,
+            num_steps=steps_c4k_s4,
+            warmup_steps=2000,
+            decay_steps=max(2000, steps_c4k_s4 // 10),
+            token_milestones_b=c4k_ms_wsd,
+        ),
+    )
+
     # --- 6) Local 4090 Smoke-Test Config (10 steps, FlatMemmapDataset, NO W&B, fast verify) ---
     sm6, mlp6 = make_backbone_blocks(6, hidden_size=512, intermediate_size=1536, num_heads=8)
     smoke_cfg = {
@@ -992,6 +1070,31 @@ def main() -> None:
         OUT_DIR / "smoke_4090_compact4k_s4_fsq16k_pyramid.yml",
         "12-step local RTX 4090 smoke test of lm_engine.pretrain + learned_tokenizer (Compact-4k 2-Stage FSQ-16k Pyramid s=(2,2)).",
         smoke_fsq,
+    )
+
+    # Also a 12-step local smoke test for Pure-Discrete Contrastive FSQ-16k + Slim stage_dims + Heavy Decoder!
+    smoke_fsq_con = yaml.safe_load(yaml.safe_dump(smoke_fsq))
+    sm6_384, mlp6_384 = make_backbone_blocks(6, hidden_size=384, intermediate_size=1536, num_heads=6)
+    smoke_fsq_con["model_args"]["pretrained_config"].update(
+        {
+            "d_local": 256,
+            "hidden_size": 384,
+            "stage_dims": [256, 256, 384],
+            "dec_post_layers": 6,
+            "fsq_levels": [8, 8, 8, 8, 4],
+            "fsq_alpha": 0.0,
+            "fsq_contrastive_weight": 0.2,
+            "fsq_contrastive_temp": 0.5,
+            "fsq_contrastive_max_samples": 256,
+            "sequence_mixer_blocks": sm6_384,
+            "mlp_blocks": mlp6_384,
+        }
+    )
+    smoke_fsq_con["save_args"]["save_path"] = "/tmp/dolomite_smoke_c4k_s4_fsq16k_contrastive"
+    write_yaml(
+        OUT_DIR / "smoke_4090_compact4k_s4_fsq16k_contrastive.yml",
+        "12-step local RTX 4090 smoke test of pure-discrete Contrastive FSQ-16k + slim stage_dims=[256,256,384] + dec_post=6.",
+        smoke_fsq_con,
     )
 
 

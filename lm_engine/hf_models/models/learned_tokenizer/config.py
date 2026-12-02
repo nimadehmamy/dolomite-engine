@@ -39,6 +39,10 @@ class LearnedTokenizerConfig(CommonConfig):
         local_dropout: float = 0.0,
         fsq_levels: list[int] | tuple[int, ...] | None = None,
         fsq_alpha: float = 0.05,
+        fsq_contrastive_weight: float = 0.0,
+        fsq_contrastive_temp: float = 0.5,
+        fsq_contrastive_max_samples: int = 256,
+        stage_dims: list[int] | tuple[int, ...] | None = None,
         bytes_per_token: float = 1.0,
         **kwargs,
     ) -> None:
@@ -72,6 +76,10 @@ class LearnedTokenizerConfig(CommonConfig):
         self.local_dropout = float(local_dropout)
         self.fsq_levels = [int(v) for v in fsq_levels] if fsq_levels is not None else None
         self.fsq_alpha = float(fsq_alpha)
+        self.fsq_contrastive_weight = float(fsq_contrastive_weight)
+        self.fsq_contrastive_temp = float(fsq_contrastive_temp)
+        self.fsq_contrastive_max_samples = int(fsq_contrastive_max_samples)
+        self.stage_dims = [int(d) for d in stage_dims] if stage_dims is not None else None
         self.bytes_per_token = float(bytes_per_token)
 
     @property

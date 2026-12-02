@@ -102,13 +102,25 @@ class LearnedTokenizerModel(LearnedTokenizerPreTrainedModel, BaseModelMixin):
             self.fuse_gate = None
         else:
             n_stages = len(config.strides)
-            stage_dims = [config.d_local]
-            for i in range(n_stages):
-                if i == n_stages - 1:
-                    stage_dims.append(config.hidden_size)
-                else:
-                    mid = ((int((config.d_local + config.hidden_size) / 2) + 63) // 64) * 64
-                    stage_dims.append(mid)
+            if config.stage_dims is not None:
+                assert len(config.stage_dims) == n_stages + 1, (
+                    f"stage_dims ({config.stage_dims}) must have length len(strides)+1 ({n_stages + 1})"
+                )
+                assert config.stage_dims[0] == config.d_local, (
+                    f"stage_dims[0] ({config.stage_dims[0]}) must equal d_local ({config.d_local})"
+                )
+                assert config.stage_dims[-1] == config.hidden_size, (
+                    f"stage_dims[-1] ({config.stage_dims[-1]}) must equal hidden_size ({config.hidden_size})"
+                )
+                stage_dims = list(config.stage_dims)
+            else:
+                stage_dims = [config.d_local]
+                for i in range(n_stages):
+                    if i == n_stages - 1:
+                        stage_dims.append(config.hidden_size)
+                    else:
+                        mid = ((int((config.d_local + config.hidden_size) / 2) + 63) // 64) * 64
+                        stage_dims.append(mid)
             self.stage_dims = stage_dims
 
             # Cumulative stride entering each encoder stage i (for exact U-Net slicing)
@@ -139,6 +151,9 @@ class LearnedTokenizerModel(LearnedTokenizerPreTrainedModel, BaseModelMixin):
                         res_std=local_res_std,
                         fsq_levels=config.fsq_levels,
                         fsq_alpha=config.fsq_alpha,
+                        fsq_contrastive_weight=config.fsq_contrastive_weight,
+                        fsq_contrastive_temp=config.fsq_contrastive_temp,
+                        fsq_contrastive_max_samples=config.fsq_contrastive_max_samples,
                     )
                 )
 
@@ -298,7 +313,9 @@ class LearnedTokenizerModel(LearnedTokenizerPreTrainedModel, BaseModelMixin):
             dec_lb = math.ceil(dec_lb_pre / up.stride) + deconv_lb + 1
         return enc_lb_bb, dec_lb
 
-    def _encode_strided(self, x_in: torch.Tensor, pos_offset: int = 0) -> tuple[torch.Tensor, list[torch.Tensor]]:
+    def _encode_strided(
+        self, x_in: torch.Tensor, pos_offset: int = 0, return_aux: bool = False
+    ) -> tuple[torch.Tensor, list[torch.Tensor]] | tuple[torch.Tensor, list[torch.Tensor], torch.Tensor | None]:
         """Run strictly causal multi-stage encoder on length-divisible-by-S embeddings."""
         B, L, C = x_in.shape
         S = self.total_stride
@@ -306,14 +323,23 @@ class LearnedTokenizerModel(LearnedTokenizerPreTrainedModel, BaseModelMixin):
         h = self.enc_pre(x_in, pos_offset=pos_offset)
         skips = [h]
         n_stages = len(self.down_stages)
+        aux_terms: list[torch.Tensor] = []
         for idx, stage in enumerate(self.down_stages):
-            h = stage(h, pos_offset=pos_offset // self.cum_strides[idx])
+            if return_aux:
+                h, aux = stage(h, pos_offset=pos_offset // self.cum_strides[idx], return_aux=True)
+                if aux is not None:
+                    aux_terms.append(aux)
+            else:
+                h = stage(h, pos_offset=pos_offset // self.cum_strides[idx])
             if idx < n_stages - 1:
                 skips.append(h)
 
         if self.direct_concat_proj is not None and self.direct_concat_norm is not None:
             raw_cat = x_in.reshape(B, M, S * C)
             h = h + self.direct_concat_norm(self.direct_concat_proj(raw_cat))
+        if return_aux:
+            fsq_aux = (sum(aux_terms) / len(aux_terms)) if aux_terms else None
+            return h, skips, fsq_aux
         return h, skips
 
     def _run_backbone(
@@ -457,7 +483,8 @@ class LearnedTokenizerModel(LearnedTokenizerPreTrainedModel, BaseModelMixin):
         self,
         x_emb: torch.Tensor,
         attention_mask: torch.Tensor | None = None,
-    ) -> torch.Tensor:
+        return_aux: bool = False,
+    ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor | None]:
         """Forward pass from raw token/byte embeddings (B, T, d_local) -> (B, T, d_local).
 
         Exposed separately so exact Jacobian causality tests can differentiate w.r.t. x_emb.
@@ -470,7 +497,8 @@ class LearnedTokenizerModel(LearnedTokenizerPreTrainedModel, BaseModelMixin):
             z = self.to_backbone(h_local)
             h_bb = self._run_backbone(z, attention_mask=attention_mask)
             y = self.dec_post(self.from_backbone(h_bb) + h_local)
-            return self.ln_f(y)
+            out = self.ln_f(y)
+            return (out, None) if return_aux else out
 
         # Handle non-multiple lengths cleanly (e.g. during generation) by causal right-padding
         pad_len = (S - (T % S)) % S
@@ -482,7 +510,11 @@ class LearnedTokenizerModel(LearnedTokenizerPreTrainedModel, BaseModelMixin):
         M = L // S
 
         # 1) Strictly causal multi-stage encoder
-        h, skips = self._encode_strided(x_in)
+        if return_aux:
+            h, skips, fsq_aux = self._encode_strided(x_in, return_aux=True)
+        else:
+            h, skips = self._encode_strided(x_in)
+            fsq_aux = None
         n_stages = len(self.down_stages)
 
         # 2) Native Transformer backbone at compressed resolution M = L // S
@@ -527,7 +559,8 @@ class LearnedTokenizerModel(LearnedTokenizerPreTrainedModel, BaseModelMixin):
         y = self.dec_post(fused)
         if pad_len > 0:
             y = y[:, :T, :]
-        return self.ln_f(y)
+        out = self.ln_f(y)
+        return (out, fsq_aux) if return_aux else out
 
     def forward(
         self,
@@ -545,5 +578,16 @@ class LearnedTokenizerModel(LearnedTokenizerPreTrainedModel, BaseModelMixin):
         assert input_ids is not None
 
         x_emb = self._embed_tokens(input_ids)
-        hidden_states = self.forward_from_embeddings(x_emb, attention_mask=attention_mask)
-        return BaseModelOutputWithPast(last_hidden_state=hidden_states, past_key_values=None)
+        need_aux = self.training and self.config.fsq_contrastive_weight > 0.0
+        if need_aux:
+            hidden_states, fsq_con_loss = self.forward_from_embeddings(
+                x_emb, attention_mask=attention_mask, return_aux=True
+            )
+        else:
+            hidden_states = self.forward_from_embeddings(x_emb, attention_mask=attention_mask)
+            fsq_con_loss = None
+        return BaseModelOutputWithPast(
+            last_hidden_state=hidden_states,
+            past_key_values=None,
+            fsq_contrastive_loss=fsq_con_loss,
+        )

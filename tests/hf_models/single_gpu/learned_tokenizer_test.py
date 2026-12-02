@@ -110,9 +110,20 @@ def verify_exact_causality(name: str, cfg_dict: dict, seq_len: int = 24) -> None
     tokens = torch.randint(0, cfg.vocab_size, (2, seq_len + 1))
     out = model_f32(input_ids=tokens[:, :-1], return_dict=True)
     loss = F.cross_entropy(out.logits.reshape(-1, cfg.vocab_size), tokens[:, 1:].reshape(-1))
+    if cfg.fsq_contrastive_weight > 0.0:
+        assert out.fsq_contrastive_loss is not None and torch.isfinite(out.fsq_contrastive_loss), (
+            f"[{name}] Missing or non-finite fsq_contrastive_loss in train()!"
+        )
+        loss = loss + out.fsq_contrastive_loss
+    else:
+        assert out.fsq_contrastive_loss is None
     loss.backward()
     grad_ok = all(p.grad is not None and torch.isfinite(p.grad).all() for p in model_f32.parameters() if p.requires_grad)
     assert grad_ok, f"[{name}] Missing or non-finite gradients!"
+    model_f32.eval()
+    with torch.no_grad():
+        eval_out = model_f32(input_ids=tokens[:, :-1], return_dict=True)
+        assert eval_out.fsq_contrastive_loss is None, f"[{name}] fsq_contrastive_loss must be None in eval()!"
 
     # 4) Generation test on odd prefix length (non-multiple of stride and window)
     model_f32.eval()
@@ -219,6 +230,17 @@ def main() -> None:
                 **_make_config(4096, 32, 64, 2, strides=[2, 2], block_type="hybrid", local_window_size=4, dec_post_layers=2),
                 "fsq_levels": [8, 8, 8, 8, 4],
                 "fsq_alpha": 0.05,
+                "direct_input_concat": False,
+            },
+        ),
+        (
+            "compact4k_s4_fsq16k_contrastive",
+            {
+                **_make_config(4096, 32, 64, 2, strides=[2, 2], block_type="hybrid", local_window_size=4, dec_post_layers=6),
+                "stage_dims": [32, 64, 64],
+                "fsq_levels": [8, 8, 8, 8, 4],
+                "fsq_alpha": 0.0,
+                "fsq_contrastive_weight": 0.2,
                 "direct_input_concat": False,
             },
         ),

@@ -383,6 +383,9 @@ class LightFSQCodebook(nn.Module):
         dim: int,
         levels: list[int] | tuple[int, ...] = (8, 8, 8, 8, 4),
         continuous_alpha: float = 0.05,
+        contrastive_weight: float = 0.0,
+        contrastive_temp: float = 0.5,
+        contrastive_max_samples: int = 256,
         std: float = 0.02,
     ) -> None:
         super().__init__()
@@ -391,6 +394,9 @@ class LightFSQCodebook(nn.Module):
         self.d_q = len(self.levels)
         self.codebook_size = math.prod(self.levels)
         self.continuous_alpha = float(continuous_alpha)
+        self.contrastive_weight = float(contrastive_weight)
+        self.contrastive_temp = float(contrastive_temp)
+        self.contrastive_max_samples = int(contrastive_max_samples)
 
         self.norm_in = LocalRMSNorm(dim)
         self.proj_down = ParameterizedLinear(dim, self.d_q, bias=True, std=std)
@@ -409,7 +415,25 @@ class LightFSQCodebook(nn.Module):
         self.register_buffer("offset", offset, persistent=False)
         self.register_buffer("radices", torch.tensor(radices, dtype=torch.long), persistent=False)
 
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
+    def _contrastive_uniformity_loss(self, x: torch.Tensor) -> torch.Tensor:
+        """Wang & Isola hyperspherical uniformity loss on pre-FSQ latents to prevent codebook collapse."""
+        z = x.float().reshape(-1, self.dim)
+        N = z.size(0)
+        if N <= 1:
+            return z.new_zeros(())
+        if N > self.contrastive_max_samples:
+            idx = torch.randperm(N, device=z.device)[: self.contrastive_max_samples]
+            z = z[idx]
+            N = self.contrastive_max_samples
+        v = F.normalize(z, dim=-1, eps=1e-6)
+        sim = v @ v.T
+        eye = torch.eye(N, dtype=torch.bool, device=z.device)
+        logits = (2.0 * (sim - 1.0) / self.contrastive_temp).masked_fill(eye, -1e9)
+        return torch.logsumexp(logits.reshape(-1), dim=0) - math.log(N * (N - 1))
+
+    def forward(
+        self, x: torch.Tensor, return_aux: bool = False
+    ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor | None]:
         u = self.proj_down(self.norm_in(x))
         hw = self.half_w.to(device=u.device, dtype=u.dtype)
         off = self.offset.to(device=u.device, dtype=u.dtype)
@@ -426,7 +450,15 @@ class LightFSQCodebook(nn.Module):
         tok_emb = self.proj_up(q_ste / hw.clamp(min=1.0)) + self.code_emb(code_ids)
         if self.continuous_alpha > 0.0:
             tok_emb = tok_emb + self.continuous_alpha * x
-        return self.norm_out(tok_emb)
+        out = self.norm_out(tok_emb)
+        if return_aux:
+            aux = (
+                self.contrastive_weight * self._contrastive_uniformity_loss(x)
+                if (self.training and self.contrastive_weight > 0.0)
+                else None
+            )
+            return out, aux
+        return out
 
 
 class DownsampleStage(nn.Module):
@@ -451,6 +483,9 @@ class DownsampleStage(nn.Module):
         res_std: float = 0.02,
         fsq_levels: list[int] | tuple[int, ...] | None = None,
         fsq_alpha: float = 0.05,
+        fsq_contrastive_weight: float = 0.0,
+        fsq_contrastive_temp: float = 0.5,
+        fsq_contrastive_max_samples: int = 256,
     ) -> None:
         super().__init__()
         self.stride = stride
@@ -474,19 +509,35 @@ class DownsampleStage(nn.Module):
             res_std=res_std,
         )
         self.fsq = (
-            LightFSQCodebook(out_dim, levels=fsq_levels, continuous_alpha=fsq_alpha, std=std)
+            LightFSQCodebook(
+                out_dim,
+                levels=fsq_levels,
+                continuous_alpha=fsq_alpha,
+                contrastive_weight=fsq_contrastive_weight,
+                contrastive_temp=fsq_contrastive_temp,
+                contrastive_max_samples=fsq_contrastive_max_samples,
+                std=std,
+            )
             if fsq_levels is not None
             else None
         )
 
-    def forward(self, x: torch.Tensor, pos_offset: int = 0) -> torch.Tensor:
+    def forward(
+        self, x: torch.Tensor, pos_offset: int = 0, return_aux: bool = False
+    ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor | None]:
         B, T, C = x.shape
         assert T % self.stride == 0, f"Length {T} must be divisible by stride {self.stride}"
         skip = self.concat_proj(x.reshape(B, T // self.stride, self.stride * C))
         h = self.conv(self.norm(x)) + skip if self.conv is not None else skip
         h = self.post(h, pos_offset=pos_offset // self.stride)
+        aux = None
         if self.fsq is not None:
-            h = self.fsq(h)
+            if return_aux:
+                h, aux = self.fsq(h, return_aux=True)
+            else:
+                h = self.fsq(h)
+        if return_aux:
+            return h, aux
         return h
 
 
