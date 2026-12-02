@@ -1,0 +1,333 @@
+diff -ruN -x __pycache__ -x '*.pyc' a/experiments/boltzmann-moe/tests/test_exact_rope_grad.py b/experiments/boltzmann-moe/tests/test_exact_rope_grad.py
+--- /dev/null
++++ b/experiments/boltzmann-moe/tests/test_exact_rope_grad.py
+@@ -0,0 +1,150 @@
++"""
++Test the `energy_exact_rope_grad` config flag (EnergyAttention_QK).
++
++With RoPE, q_t = R_t W_Q x_t and k_j = R_j W_K x_j, so
++    grad_{x_t} (q_t . k_j) = W_Q^T R_t^T k_j        (Q-role)
++    grad_{x_j} (q_t . k_j) = W_K^T R_j^T q_t        (K-role)
++The legacy code projects the RoPE-rotated attention output by W_Q^T (and
++alpha*q by W_K^T) WITHOUT R^T, so its analytic step is not grad E when RoPE is
++on. With `exact_rope_grad=True` it is. This test checks, against autograd of
++the energy E = -sum_h LSE_j(q_t . k_j / sqrt(d_h)), for full and partial rope_dim:
++
++  1. Q-role + self-K diagonal (the training path, energy_self_k_diag /
++     energy_full_per_token_grad): exact with the flag, inexact without.
++  2. Q-role + full K-role (`k_role_grad`, energy_unified_grad): same.
++  3. With NoPE / rope_cos_sin=None the flag is a no-op (bit-identical).
++  4. Config plumbing: energy_exact_rope_grad reaches every EnergyAttention_QK
++     (plain energy_attention and boltzmann_moe_energy_attention experts).
++
++The attention multiplier (1/sqrt(d_h)) is still dropped from the analytic
++step (absorbed by the projection), so we compare  scale * analytic  to
++-autograd.
++
++Run (compute node; CPU is enough, ~10 s):
++    source /proj/dmfexp/nima/Code/nanoGPT-og/.venv/bin/activate
++    export PYTHONPATH=/proj/dmfexp/nima/Code/dolomite-engine:$PYTHONPATH
++    cd /proj/dmfexp/nima/Code/dolomite-engine
++    python experiments/boltzmann-moe/tests/test_exact_rope_grad.py
++(or `python -m pytest experiments/boltzmann-moe/tests/test_exact_rope_grad.py -q`)
++"""
++
++import math
++
++import torch
++
++from lm_engine.hf_models.modeling_utils.position_embedding import RoPE, apply_rotary_pos_emb
++from lm_engine.hf_models.modeling_utils.sequence_mixer_blocks.energy_attention import EnergyAttention_QK
++
++DTYPE = torch.float64
++D, H, DH, B, T = 48, 3, 16, 2, 12
++
++
++def _make(exact: bool, pe: str = "rope") -> EnergyAttention_QK:
++    torch.manual_seed(0)
++    m = EnergyAttention_QK(
++        hidden_size=D, num_attention_heads=H, num_key_value_heads=H, attention_multiplier=None,
++        sliding_window=None, position_embedding_type=pe, add_bias=False, qkv_bias=False,
++        softmax_dropout=0.0, dropout=0.0, init_method="normal", initializer_range=0.02,
++        m_width=None, num_layers=1, causal=True, layer_idx=0, use_padding_free_transformer=False,
++        head_dim=DH, exact_rope_grad=exact,
++    ).to(DTYPE).eval()
++    with torch.no_grad():                       # non-trivial attention patterns
++        m.c_attn.weight.normal_(0.0, 0.4)
++    return m
++
++
++def _rope(rope_dim: int):
++    cos, sin = RoPE(rope_dim, max_position_embeddings=64)(T, dtype=DTYPE)
++    return cos[None, None], sin[None, None]     # (1, 1, T, rope_dim), as in mixins/dense/base.py
++
++
++def _qk(m, x, cs):
++    qk = m.c_attn(x).view(B, T, 2, H, DH)
++    q, k = qk.unbind(2)
++    q, k = q.transpose(1, 2), k.transpose(1, 2)
++    return apply_rotary_pos_emb(q, cs), apply_rotary_pos_emb(k, cs)
++
++
++def _errs(rope_dim: int):
++    out = {}
++    for exact in (False, True):
++        m = _make(exact)
++        cs = _rope(rope_dim)
++        scale = 1.0 / math.sqrt(DH)
++        torch.manual_seed(1)
++        x = torch.randn(B, T, D, dtype=DTYPE, requires_grad=True)
++
++        # (2) full K-role: E = sum_t E_t with every key live.
++        g_full, = torch.autograd.grad(m.energy_per_token(x, rope_cos_sin=cs).sum(), x)
++        with torch.no_grad():
++            fwd = m(x, rope_cos_sin=cs)
++            an_full = fwd + m.k_role_grad(x, rope_cos_sin=cs)
++            an_diag = fwd + m.k_role_self_diagonal(x, rope_cos_sin=cs)
++
++        # (1) per-token gradient of E_t at x_t: q_t and the DIAGONAL key k_t
++        # live, off-diagonal keys k_{j<t} frozen (they belong to other tokens).
++        q, k = _qk(m, x, cs)
++        _, k_frozen = _qk(m, x.detach(), cs)
++        s = torch.matmul(q, k_frozen.transpose(-2, -1)) * scale
++        eye = torch.eye(T, dtype=torch.bool)
++        s = torch.where(eye, ((q * k).sum(-1) * scale).unsqueeze(-1), s)
++        s = s.masked_fill(~torch.ones(T, T, dtype=torch.bool).tril(), float("-inf"))
++        g_diag, = torch.autograd.grad(-torch.logsumexp(s, -1).sum(), x)
++
++        out[exact] = dict(
++            full=(scale * an_full + g_full).abs().max().item(),
++            diag=(scale * an_diag + g_diag).abs().max().item(),
++        )
++    return out
++
++
++def test_exact_rope_grad_full_and_partial():
++    for rope_dim in (DH, DH // 2):              # full RoPE and NoPE+RoPE split
++        e = _errs(rope_dim)
++        print(f"rope_dim={rope_dim}: max|err| flag_off={e[False]} flag_on={e[True]}")
++        for term in ("full", "diag"):
++            assert e[True][term] < 1e-10, (rope_dim, term, e)
++            assert e[False][term] > 1e-3, (rope_dim, term, e)
++
++
++def test_flag_noop_without_rope():
++    torch.manual_seed(1)
++    x = torch.randn(B, T, D, dtype=DTYPE)
++    for pe, cs in (("nope", None), ("rope", None)):
++        a, b = _make(False, pe), _make(True, pe)
++        with torch.no_grad():
++            assert torch.equal(a(x, rope_cos_sin=cs), b(x, rope_cos_sin=cs))
++            assert torch.equal(a.k_role_self_diagonal(x, cs), b.k_role_self_diagonal(x, cs))
++            assert torch.equal(a.k_role_grad(x, cs), b.k_role_grad(x, cs))
++
++
++def test_config_plumbing():
++    from lm_engine.hf_models.modeling_utils.sequence_mixer_blocks import get_sequence_mixer
++    from lm_engine.hf_models.models.energy.config import EnergyConfig
++
++    for flag in (False, True):
++        kw = dict(
++            vocab_size=64, hidden_size=D, num_layers=2, position_embedding_type="rope", rope_dim=DH,
++            max_position_embeddings=64,
++            sequence_mixer_blocks=[
++                {"sequence_mixer_type": "energy_attention", "num_attention_heads": H,
++                 "num_key_value_heads": H, "head_dim": DH},
++                {"sequence_mixer_type": "boltzmann_moe_energy_attention", "num_attention_heads": 4,
++                 "num_key_value_heads": 4, "n_attn_experts": 2},
++            ],
++            mlp_blocks=[{"mlp_type": "MLP"}, {"mlp_type": "MLP"}],
++        )
++        if flag:
++            kw["energy_exact_rope_grad"] = True
++        cfg = EnergyConfig(**kw)
++        assert cfg.energy_exact_rope_grad is flag
++        mods = [get_sequence_mixer(cfg, True, False, i) for i in range(2)]
++        qk = [mm for mod in mods for mm in mod.modules() if isinstance(mm, EnergyAttention_QK)]
++        assert len(qk) == 3 and all(mm.exact_rope_grad is flag for mm in qk), [mm.exact_rope_grad for mm in qk]
++
++
++if __name__ == "__main__":
++    test_exact_rope_grad_full_and_partial()
++    test_flag_noop_without_rope()
++    test_config_plumbing()
++    print("ALL PASS")
+diff -ruN -x __pycache__ -x '*.pyc' a/lm_engine/hf_models/config/__init__.py b/lm_engine/hf_models/config/__init__.py
+--- a/lm_engine/hf_models/config/__init__.py
++++ b/lm_engine/hf_models/config/__init__.py
+@@ -162,6 +162,7 @@
+         energy_unified_grad: bool = False,
+         energy_self_k_diag: bool = False,
+         energy_full_per_token_grad: bool = False,
++        energy_exact_rope_grad: bool = False,
+         scale_ff_init: float | list[float] | None = None,
+         energy_descent_loss_coef: float = 0.0,
+         energy_action_loss_coef: float = 0.0,
+@@ -207,6 +208,10 @@
+         self.energy_unified_grad = energy_unified_grad
+         self.energy_self_k_diag = energy_self_k_diag
+         self.energy_full_per_token_grad = energy_full_per_token_grad
++        # Inverse-RoPE (R_t^T) before the W_Q^T / W_K^T back-projection in energy
++        # attention, making the analytic step exact under RoPE. Default False =
++        # legacy behaviour. See experiments/boltzmann-moe/ROPE_GRAD_FIX.md.
++        self.energy_exact_rope_grad = energy_exact_rope_grad
+         self.scale_ff_init = scale_ff_init
+         self.energy_descent_loss_coef = energy_descent_loss_coef
+         self.energy_action_loss_coef = energy_action_loss_coef
+diff -ruN -x __pycache__ -x '*.pyc' a/lm_engine/hf_models/modeling_utils/sequence_mixer_blocks/energy_attention.py b/lm_engine/hf_models/modeling_utils/sequence_mixer_blocks/energy_attention.py
+--- a/lm_engine/hf_models/modeling_utils/sequence_mixer_blocks/energy_attention.py
++++ b/lm_engine/hf_models/modeling_utils/sequence_mixer_blocks/energy_attention.py
+@@ -59,12 +59,20 @@
+         stop_grad_key: bool = False,
+         add_wv_wo: bool = False,
+         head_dim: int | None = None,
++        exact_rope_grad: bool = False,
+     ) -> EnergyAttention_QK:
+         super().__init__()
+ 
+         self.causal = causal
+         self.stop_grad_key = stop_grad_key
+         self.add_wv_wo = add_wv_wo
++        # energy_exact_rope_grad: apply the inverse RoPE rotation R_t^T to the
++        # attention output (and to alpha_tt*q / alpha^T q in the K-role terms)
++        # before projecting back by W_Q^T / W_K^T, so the update is the exact
++        # gradient of E = -LSE(q_t . k_j) when RoPE is on. Default False keeps
++        # the legacy (RoPE-inexact) dynamics of existing checkpoints.
++        # See experiments/boltzmann-moe/ROPE_GRAD_FIX.md.
++        self.exact_rope_grad = exact_rope_grad
+         self.hidden_size = hidden_size
+         self.num_heads = num_attention_heads
+         self.num_key_value_heads = num_key_value_heads
+@@ -157,7 +165,28 @@
+         mark_parameter_as_mup_learning_rate(self.c_attn.weight)
+ 
+     def extra_repr(self) -> str:
+-        return f"sliding_window={self.sliding_window}, energy_attention=True"
++        return (
++            f"sliding_window={self.sliding_window}, energy_attention=True, "
++            f"exact_rope_grad={self.exact_rope_grad}"
++        )
++
++    def _unrope(self, x: torch.Tensor, rope_cos_sin) -> torch.Tensor:
++        """Apply R_t^T (inverse RoPE rotation, i.e. rotation by -theta_t) when
++        energy_exact_rope_grad is on; identity otherwise.
++
++        ``x`` must be in the SAME layout as the query/key tensors were when
++        ``apply_rotary_pos_emb`` was applied to them ([B, H, T, d_h], or
++        [total_q, H, d_h] in the padding-free path), so that ``rope_cos_sin``
++        broadcasts identically. ``apply_rotary_pos_emb(x, (cos, -sin))`` is
++        exactly the transpose of ``apply_rotary_pos_emb(x, (cos, sin))``
++        because sin is duplicated across the two rotate_half halves
++        (cat(freqs, freqs)); it respects the partial-rope split (NoPE dims
++        first, rotated dims last) and any YaRN mscale on cos/sin.
++        """
++        if not self.exact_rope_grad or self.position_embedding_type != "rope" or rope_cos_sin is None:
++            return x
++        cos, sin = rope_cos_sin
++        return apply_rotary_pos_emb(x, (cos, -sin))
+ 
+     def _get_q_weight_for_output(self) -> torch.Tensor:
+         """Extract Q projection weights for energy attention output projection."""
+@@ -333,10 +362,14 @@
+                 else:
+                     hidden_states = self.W_O(attn_output.reshape(batch_size, query_length, self.hidden_size))
+             elif self.use_padding_free_transformer:
++                # [total_q, H, d_h] == layout of query when RoPE was applied
++                attn_output = self._unrope(attn_output, rope_cos_sin)
+                 attn_output = attn_output.permute(1, 0, 2)
+                 hidden_states = torch.einsum("hts,hcs->tc", attn_output, W_Q)
+             else:
+                 attn_output = attn_output.transpose(1, 2)
++                # [B, H, T, d_h] == layout of query when RoPE was applied
++                attn_output = self._unrope(attn_output, rope_cos_sin)
+                 hidden_states = torch.einsum("bhts,hcs->btc", attn_output, W_Q)
+         else:
+             assert self.sliding_window is None
+@@ -371,6 +404,7 @@
+             if self.add_wv_wo:
+                 hidden_states = self.W_O(attn_output.reshape(batch_size, query_length, self.hidden_size))
+             else:
++                attn_output = self._unrope(attn_output, rope_cos_sin)  # [B, H, T, d_h]
+                 hidden_states = torch.einsum("bhts,hcs->btc", attn_output, W_Q)
+ 
+ 
+@@ -454,6 +488,8 @@
+         # diag-K contribution: out[B] = alpha_BB * q_B   (no /sqrt(d_h);
+         # the standard attn_out also drops this factor — Π absorbs the scale).
+         out = alpha_diag.unsqueeze(-1) * query                  # [B, H, T, d_h]
++        # Exact under RoPE: grad wrt x_t of q_t . R_t W_K x_t is W_K^T R_t^T q_t.
++        out = self._unrope(out, rope_cos_sin)
+ 
+         # Project by W_K^T (second hidden_size rows of c_attn.weight).
+         k_weight = self.c_attn.weight[self.qk_dim:]
+@@ -502,6 +538,8 @@
+         # = (alpha^T @ Q)[B] computed via dim swap.
+         # alpha.transpose(-2, -1) has shape [B, H, Tk, Tq] indexed as alpha_T[B, A] = alpha[A, B].
+         out_K = torch.matmul(alpha.transpose(-2, -1), query)  # [B, H, Tk, d_h]
++        # Exact under RoPE: key position B gets R_B^T (row index of out_K is B).
++        out_K = self._unrope(out_K, rope_cos_sin)
+ 
+         # Project by W_K^T (second hidden_size rows of c_attn.weight reshaped to (H, hidden, d_h)).
+         k_weight = self.c_attn.weight[self.qk_dim:]                           # [H*d_h, hidden]
+@@ -577,6 +615,7 @@
+         temperature: float = 1.0,
+         stop_grad_key: bool = False,
+         add_wv_wo: bool = False,
++        exact_rope_grad: bool = False,
+     ) -> None:
+         super().__init__()
+         self.hidden_size = hidden_size
+@@ -603,6 +642,7 @@
+             use_padding_free_transformer=use_padding_free_transformer,
+             stop_grad_key=stop_grad_key,
+             add_wv_wo=add_wv_wo,
++            exact_rope_grad=exact_rope_grad,
+         )
+         self.experts = nn.ModuleList([EnergyAttention_QK(**expert_kwargs) for _ in range(n_attn_experts)])
+ 
+diff -ruN -x __pycache__ -x '*.pyc' a/lm_engine/hf_models/modeling_utils/sequence_mixer_blocks/__init__.py b/lm_engine/hf_models/modeling_utils/sequence_mixer_blocks/__init__.py
+--- a/lm_engine/hf_models/modeling_utils/sequence_mixer_blocks/__init__.py
++++ b/lm_engine/hf_models/modeling_utils/sequence_mixer_blocks/__init__.py
+@@ -216,6 +216,7 @@
+             stop_grad_key=getattr(config, "energy_stop_grad_key", False),
+             add_wv_wo=getattr(config, "energy_attn_add_wv_wo", False),
+             head_dim=getattr(block, "head_dim", None),
++            exact_rope_grad=getattr(config, "energy_exact_rope_grad", False),
+         )
+     elif sequence_mixer_type == "boltzmann_moe_energy_attention":
+         return BoltzmannMoE_Energy_Attention(
+@@ -240,6 +241,7 @@
+             temperature=block.temperature,
+             stop_grad_key=getattr(config, "energy_stop_grad_key", False),
+             add_wv_wo=getattr(config, "energy_attn_add_wv_wo", False),
++            exact_rope_grad=getattr(config, "energy_exact_rope_grad", False),
+         )
+     else:
+         sequence_mixer_kwargs = dict(
+diff -ruN -x __pycache__ -x '*.pyc' a/lm_engine/hf_models/models/energy/layer.py b/lm_engine/hf_models/models/energy/layer.py
+--- a/lm_engine/hf_models/models/energy/layer.py
++++ b/lm_engine/hf_models/models/energy/layer.py
+@@ -472,6 +472,7 @@
+         layer_idx: int,
+         use_padding_free_transformer: bool,
+         stop_grad_key: bool = False,
++        exact_rope_grad: bool = False,
+     ) -> None:
+         super().__init__()
+         from ...modeling_utils.sequence_mixer_blocks.energy_attention import EnergyAttention_QK
+@@ -500,6 +501,7 @@
+             layer_idx=layer_idx,
+             use_padding_free_transformer=use_padding_free_transformer,
+             stop_grad_key=stop_grad_key,
++            exact_rope_grad=exact_rope_grad,
+         )
+         ffn_kwargs = dict(
+             hidden_size=hidden_size,
+@@ -768,6 +770,7 @@
+                 layer_idx=layer_idx,
+                 use_padding_free_transformer=use_padding_free_transformer,
+                 stop_grad_key=getattr(config, 'energy_stop_grad_key', False),
++                exact_rope_grad=getattr(config, 'energy_exact_rope_grad', False),
+             )
+             self.proj_attn = nn.Linear(hidden_size, hidden_size, bias=False)
+             self.proj_mlp  = nn.Linear(hidden_size, hidden_size, bias=False)

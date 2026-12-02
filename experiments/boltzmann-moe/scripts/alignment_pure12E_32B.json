@@ -1,0 +1,12 @@
+{
+  "model": "pure_1x12E_134M_32B",
+  "n_layers": 1,
+  "energy_layers": [
+    0
+  ],
+  "standard_layers": [],
+  "pair_labels": [],
+  "attn_cos": [],
+  "mlp_cos": [],
+  "delta_cos": []
+}
