@@ -1,0 +1,27 @@
+{
+  "checkpoint": "/proj/dmfexp/nima/checkpoints/learned_tokenizer_32B/lt_400M_compact4k_conv_s1/unsharded_step44000",
+  "model_type": "learned_tokenizer",
+  "vocab_size": 4096,
+  "total_stride": 1,
+  "seq_len": 4096,
+  "overall_bpb": 0.7930378590789401,
+  "total_bytes": 2011225,
+  "total_tokens": 668228,
+  "bytes_per_token": 3.0097885751569824,
+  "eval_seconds": 30.978832084219903,
+  "throughput_kb_per_sec": 63.400934829398324,
+  "per_domain": {
+    "math": {
+      "bpb": 0.4451911335204975,
+      "bytes": 602648,
+      "tokens": 232625,
+      "bytes_per_token": 2.590641590542719
+    },
+    "web": {
+      "bpb": 0.9418611988497474,
+      "bytes": 1408577,
+      "tokens": 435603,
+      "bytes_per_token": 3.233625571908366
+    }
+  }
+}

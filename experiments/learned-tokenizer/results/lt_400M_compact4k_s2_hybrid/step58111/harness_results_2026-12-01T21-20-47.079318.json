@@ -26,17 +26,17 @@
     },
     "gsm8k": {
       "alias": "gsm8k",
-      "exact_match,strict-match": 0.0,
-      "exact_match_stderr,strict-match": 0.0,
-      "exact_match,flexible-extract": 0.0,
-      "exact_match_stderr,flexible-extract": 0.0
+      "exact_match,strict-match": 0.009097801364670205,
+      "exact_match_stderr,strict-match": 0.002615326510775673,
+      "exact_match,flexible-extract": 0.019711902956785442,
+      "exact_match_stderr,flexible-extract": 0.0038289829787357004
     },
     "gsm8k_cot": {
       "alias": "gsm8k_cot",
-      "exact_match,strict-match": 0.0,
-      "exact_match_stderr,strict-match": 0.0,
-      "exact_match,flexible-extract": 0.0,
-      "exact_match_stderr,flexible-extract": 0.0
+      "exact_match,strict-match": 0.02577710386656558,
+      "exact_match_stderr,strict-match": 0.004365042953621823,
+      "exact_match,flexible-extract": 0.03184230477634572,
+      "exact_match_stderr,flexible-extract": 0.0048363485582609235
     },
     "hellaswag": {
       "alias": "hellaswag",
@@ -743,7 +743,8 @@
         "version": 3.0,
         "pretrained": "/proj/dmfexp/nima/checkpoints/learned_tokenizer_32B/lt_400M_compact4k_s2_hybrid/unsharded_step58111",
         "dtype": "bfloat16",
-        "trust_remote_code": true
+        "trust_remote_code": true,
+        "max_length": 8192
       }
     },
     "gsm8k_cot": {
@@ -855,7 +856,8 @@
         "version": 3.0,
         "pretrained": "/proj/dmfexp/nima/checkpoints/learned_tokenizer_32B/lt_400M_compact4k_s2_hybrid/unsharded_step58111",
         "dtype": "bfloat16",
-        "trust_remote_code": true
+        "trust_remote_code": true,
+        "max_length": 8192
       }
     },
     "hellaswag": {
