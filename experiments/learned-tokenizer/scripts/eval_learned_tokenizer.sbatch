@@ -129,10 +129,13 @@ fi
 if ls "${UNSHARDED}"/harness_results*.json >/dev/null 2>&1; then
     echo "=== [${ARM_NAME}] Step 4/4: harness_results*.json already exists — skipping harness"
 else
-    echo "=== [${ARM_NAME}] Step 4/4: running eval_harness_lt.py over: ${EVAL_TASKS}"
+    # Compute true token/byte max_length = max_position_embeddings * prod(strides)
+    # so strided byte/compact4k models do NOT truncate 8-shot GSM8K-CoT prompts at 3840 bytes!
+    MAX_LEN=$(python -c "import json, math; c=json.load(open('${UNSHARDED}/config.json')); print(int(c.get('max_position_embeddings', 4096)) * int(math.prod(c.get('strides', [1]))))")
+    echo "=== [${ARM_NAME}] Step 4/4: running eval_harness_lt.py (max_length=${MAX_LEN}, batch_size=${BATCH_SIZE}) over: ${EVAL_TASKS}"
     python "${LT_SD}/eval_harness_lt.py" \
         --model hf \
-        --model_args "pretrained=${UNSHARDED},dtype=bfloat16,trust_remote_code=True" \
+        --model_args "pretrained=${UNSHARDED},dtype=bfloat16,trust_remote_code=True,max_length=${MAX_LEN}" \
         --tasks "${EVAL_TASKS}" \
         --device cuda:0 \
         --batch_size "${BATCH_SIZE}" \

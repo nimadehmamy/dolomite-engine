@@ -55,15 +55,18 @@ class LocalRotaryEmbedding(nn.Module):
         self.cos_cached = emb.cos().to(dtype)
         self.sin_cached = emb.sin().to(dtype)
 
-    def forward(self, seq_len: int, device: torch.device, dtype: torch.dtype) -> tuple[torch.Tensor, torch.Tensor]:
+    def forward(
+        self, seq_len: int, device: torch.device, dtype: torch.dtype, pos_offset: int = 0
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        need_len = pos_offset + seq_len
         if (
             self.cos_cached.numel() == 0
-            or self.cos_cached.shape[0] < seq_len
+            or self.cos_cached.shape[0] < need_len
             or self.cos_cached.device != device
             or self.cos_cached.dtype != dtype
         ):
-            self._build_cache(max(seq_len, self.max_seq_len), device, dtype)
-        return self.cos_cached[:seq_len], self.sin_cached[:seq_len]
+            self._build_cache(max(need_len, self.max_seq_len), device, dtype)
+        return self.cos_cached[pos_offset:need_len], self.sin_cached[pos_offset:need_len]
 
 
 def _rotate_half(x: torch.Tensor) -> torch.Tensor:
@@ -250,7 +253,7 @@ class LocalCausalAttentionBlock(nn.Module):
         block_mask = (k_idx <= q_idx) & (k_idx > q_idx - window_size)
         self.register_buffer("block_mask", block_mask, persistent=False)
 
-    def _local_attn(self, x: torch.Tensor) -> torch.Tensor:
+    def _local_attn(self, x: torch.Tensor, pos_offset: int = 0) -> torch.Tensor:
         B, T, C = x.shape
         W = self.window_size
         H = self.n_heads
@@ -262,7 +265,7 @@ class LocalCausalAttentionBlock(nn.Module):
         k = self.k_norm(k).transpose(1, 2)
         v = v.transpose(1, 2)
 
-        cos, sin = self.rope(T, device=x.device, dtype=q.dtype)
+        cos, sin = self.rope(T, device=x.device, dtype=q.dtype, pos_offset=pos_offset)
         q, k = _apply_local_rope(q, k, cos, sin)
 
         if T <= W:
@@ -307,8 +310,8 @@ class LocalCausalAttentionBlock(nn.Module):
             out = out[:, :, :T, :]
         return self.proj(out.transpose(1, 2).contiguous().view(B, T, C))
 
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
-        x = x + self.drop(self._local_attn(self.norm1(x)))
+    def forward(self, x: torch.Tensor, pos_offset: int = 0) -> torch.Tensor:
+        x = x + self.drop(self._local_attn(self.norm1(x), pos_offset=pos_offset))
         h = self.norm2(x)
         x = x + self.drop(self.w3(F.silu(self.w1(h)) * self.w2(h)))
         return x
@@ -358,9 +361,12 @@ class LocalResidualStack(nn.Module):
                 )
         self.blocks = nn.ModuleList(blocks)
 
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
+    def forward(self, x: torch.Tensor, pos_offset: int = 0) -> torch.Tensor:
         for blk in self.blocks:
-            x = blk(x)
+            if isinstance(blk, LocalCausalAttentionBlock):
+                x = blk(x, pos_offset=pos_offset)
+            else:
+                x = blk(x)
         return x
 
 
@@ -473,12 +479,12 @@ class DownsampleStage(nn.Module):
             else None
         )
 
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
+    def forward(self, x: torch.Tensor, pos_offset: int = 0) -> torch.Tensor:
         B, T, C = x.shape
         assert T % self.stride == 0, f"Length {T} must be divisible by stride {self.stride}"
         skip = self.concat_proj(x.reshape(B, T // self.stride, self.stride * C))
         h = self.conv(self.norm(x)) + skip if self.conv is not None else skip
-        h = self.post(h)
+        h = self.post(h, pos_offset=pos_offset // self.stride)
         if self.fsq is not None:
             h = self.fsq(h)
         return h
@@ -526,8 +532,8 @@ class UpsampleStage(nn.Module):
             res_std=res_std,
         )
 
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
+    def forward(self, x: torch.Tensor, pos_offset: int = 0) -> torch.Tensor:
         B, M, _ = x.shape
         skip = self.skip_proj(x).view(B, M * self.stride, -1)
         h = self.deconv(self.norm(x)) + skip if self.deconv is not None else skip
-        return self.post(h)
+        return self.post(h, pos_offset=pos_offset * self.stride)

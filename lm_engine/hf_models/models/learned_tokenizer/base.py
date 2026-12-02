@@ -10,6 +10,8 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
+from ....enums import Kernel
+from ....kernels import is_kernel_allowed
 from ...cache import GenerationCache
 from ...mixins import BaseModelMixin, PreTrainedModelMixin
 from ...mixins.modeling_outputs import BaseModelOutputWithPast
@@ -20,7 +22,14 @@ from ...modeling_utils import (
     get_normalization_function,
 )
 from ...parameter import mark_parameter_as_no_weight_decay
-from .blocks import DownsampleStage, LocalRMSNorm, LocalResidualStack, UpsampleStage
+from .blocks import (
+    CausalConvResBlock,
+    DownsampleStage,
+    LocalCausalAttentionBlock,
+    LocalRMSNorm,
+    LocalResidualStack,
+    UpsampleStage,
+)
 from .config import LearnedTokenizerConfig
 
 
@@ -238,20 +247,104 @@ class LearnedTokenizerModel(LearnedTokenizerPreTrainedModel, BaseModelMixin):
         """Called during efficient_initialization after to_empty(device)."""
         self._init_learned_tokens()
 
+    def _embed_tokens(self, input_ids: torch.Tensor) -> torch.Tensor:
+        x_emb = self.wte(input_ids)
+        x_emb = self.embedding_dropout(x_emb)
+        if self.m_emb is not None:
+            x_emb = x_emb * self.m_emb
+        return x_emb
+
+    @staticmethod
+    def _stack_lookback(stack: LocalResidualStack) -> int:
+        lb = 0
+        for blk in stack.blocks:
+            if isinstance(blk, CausalConvResBlock):
+                lb += blk.dwconv.left_pad
+            elif isinstance(blk, LocalCausalAttentionBlock):
+                lb += blk.window_size - 1
+        return lb
+
+    def _get_local_lookbacks(self) -> tuple[int, int]:
+        """Return exact lookbacks `(enc_lb, dec_lb)`.
+
+        For `total_stride == 1`: fine-token lookbacks of `enc_pre` and `dec_post`.
+        For `total_stride > 1`: chunk-resolution (backbone steps of size S) lookbacks
+        `(enc_lb_bb, dec_lb_bb)` such that running the local encoder/decoder on the
+        bounded suffix window matches full-sequence `forward_from_embeddings` bit-exactly.
+        """
+        S = self.total_stride
+        enc_pre_lb = self._stack_lookback(self.enc_pre)
+        dec_post_lb = self._stack_lookback(self.dec_post)
+        if S == 1:
+            return enc_pre_lb, dec_post_lb
+
+        n_stages = len(self.down_stages)
+        # Encoder fine-token lookback through enc_pre + all down_stages
+        enc_fine_lb = enc_pre_lb
+        for idx, stage in enumerate(self.down_stages):
+            c_in = self.cum_strides[idx]
+            c_out = c_in * stage.stride
+            if stage.conv is not None:
+                enc_fine_lb += stage.conv.left_pad * c_in
+            enc_fine_lb += self._stack_lookback(stage.post) * c_out
+        enc_lb_bb = math.ceil(enc_fine_lb / S) + 1
+
+        # Decoder lookback traced backwards from fine output to backbone resolution
+        dec_lb = dec_post_lb + S  # covers dec_post + up to (S-1) right-pad + 1 shift
+        for r in range(n_stages):
+            up = self.up_stages[n_stages - 1 - r]
+            dec_lb_pre = dec_lb + self._stack_lookback(up.post)
+            deconv_lb = math.ceil((up.deconv.deconv.kernel_size[0] - 1) / up.stride) if up.deconv is not None else 0
+            dec_lb = math.ceil(dec_lb_pre / up.stride) + deconv_lb + 1
+        return enc_lb_bb, dec_lb
+
+    def _encode_strided(self, x_in: torch.Tensor, pos_offset: int = 0) -> tuple[torch.Tensor, list[torch.Tensor]]:
+        """Run strictly causal multi-stage encoder on length-divisible-by-S embeddings."""
+        B, L, C = x_in.shape
+        S = self.total_stride
+        M = L // S
+        h = self.enc_pre(x_in, pos_offset=pos_offset)
+        skips = [h]
+        n_stages = len(self.down_stages)
+        for idx, stage in enumerate(self.down_stages):
+            h = stage(h, pos_offset=pos_offset // self.cum_strides[idx])
+            if idx < n_stages - 1:
+                skips.append(h)
+
+        if self.direct_concat_proj is not None and self.direct_concat_norm is not None:
+            raw_cat = x_in.reshape(B, M, S * C)
+            h = h + self.direct_concat_norm(self.direct_concat_proj(raw_cat))
+        return h, skips
+
     def _run_backbone(
         self,
         z: torch.Tensor,
         attention_mask: torch.Tensor | None = None,
+        past_key_values: GenerationCache | None = None,
     ) -> torch.Tensor:
         B, M, _ = z.shape
         device = z.device
-        position_ids = torch.arange(0, M, dtype=torch.long, device=device).unsqueeze(0)
-        rope_cos_sin = self._get_rope_cos_sin(M, position_ids, dtype=z.dtype)
+        past_length = 0 if past_key_values is None else past_key_values.get_seq_length()
+        key_length = past_length + M
+        position_ids = torch.arange(past_length, key_length, dtype=torch.long, device=device).unsqueeze(0)
+        rope_cos_sin = self._get_rope_cos_sin(key_length, position_ids, dtype=z.dtype)
+
+        # PyTorch SDPA's `is_causal=True` aligns the causal triangle to the top-left, which
+        # would mask out cached keys when past_length > 0. Passing an all-ones mask forces
+        # the exact bottom-right aligned causal mask for SDPA while leaving FA2/FA3 untouched.
+        mask_in = attention_mask
+        if (
+            mask_in is None
+            and past_length > 0
+            and not (is_kernel_allowed(Kernel.flash_attention_2) or is_kernel_allowed(Kernel.flash_attention_3))
+        ):
+            mask_in = torch.ones((B, key_length), dtype=torch.bool, device=device)
+
         causal_mask = self._get_maybe_causal_mask(
-            attention_mask=attention_mask,
+            attention_mask=mask_in,
             batch_size=B,
             query_length=M,
-            key_length=M,
+            key_length=key_length,
             dtype=z.dtype,
             device=device,
         )
@@ -260,13 +353,105 @@ class LearnedTokenizerModel(LearnedTokenizerPreTrainedModel, BaseModelMixin):
         for block in self.h:
             hidden_states = block(
                 hidden_states,
-                past_key_values=None,
+                past_key_values=past_key_values,
                 attention_mask=causal_mask,
                 rope_cos_sin=rope_cos_sin,
                 cu_seqlens=None,
                 max_seqlen=None,
             )
         return self.ln_backbone(hidden_states)
+
+    def _decode_strided_suffix(
+        self,
+        h_bb_buf: torch.Tensor,
+        h_bb_buf_start: int,
+        x_emb_buf: torch.Tensor,
+        x_emb_buf_start: int,
+        T: int,
+        enc_lb_bb: int,
+        dec_lb_bb: int,
+    ) -> torch.Tensor:
+        """Decode ONLY the last fine position `T - 1` using bounded suffix windows.
+
+        Mathematically bit-exact with `forward_from_embeddings(...)[:, T - 1 : T, :]`.
+        """
+        B, _, C = x_emb_buf.shape
+        S = self.total_stride
+        n_stages = len(self.down_stages)
+        pad_len = (S - (T % S)) % S
+        L = T + pad_len
+        M = L // S
+        M_complete = T // S
+
+        dec_start_bb = max(0, M - dec_lb_bb)
+        enc_start_bb = max(0, dec_start_bb - enc_lb_bb) if dec_start_bb > 0 else 0
+        enc_start_tok = enc_start_bb * S
+        dec_start_tok = dec_start_bb * S
+
+        # Extract x_emb[enc_start_tok : T] and right-pad to L
+        x_win = x_emb_buf[:, enc_start_tok - x_emb_buf_start : T - x_emb_buf_start, :]
+        if pad_len > 0:
+            x_win = F.pad(x_win, (0, 0, 0, pad_len))
+
+        _, skips_enc = self._encode_strided(x_win, pos_offset=enc_start_tok)
+
+        # Build dec_ctx covering [dec_start_bb .. M] of [bos_latent, h_bb[0..M-1]]:
+        # For an incomplete final chunk (pad_len > 0), append 1 dummy zero latent (unreachable at T-1).
+        M_dec = M - dec_start_bb
+        L_dec = M_dec * S
+        if dec_start_bb == 0:
+            parts = [self.bos_latent.expand(B, 1, -1)]
+            if M_complete > 0:
+                parts.append(h_bb_buf[:, 0 - h_bb_buf_start : M_complete - h_bb_buf_start, :])
+            if pad_len > 0:
+                parts.append(torch.zeros(B, 1, self.embed_dim, device=x_emb_buf.device, dtype=x_emb_buf.dtype))
+            dec_ctx = torch.cat(parts, dim=1)
+        else:
+            parts = [h_bb_buf[:, (dec_start_bb - 1) - h_bb_buf_start : M_complete - h_bb_buf_start, :]]
+            if pad_len > 0:
+                parts.append(torch.zeros(B, 1, self.embed_dim, device=x_emb_buf.device, dtype=x_emb_buf.dtype))
+            dec_ctx = torch.cat(parts, dim=1)
+
+        mid_idx = 0
+        cur_pos_off = dec_start_bb
+        for k, stage in enumerate(self.up_stages):
+            dec_ctx = stage(dec_ctx, pos_offset=cur_pos_off)
+            cur_pos_off *= stage.stride
+            res_idx = n_stages - 1 - k
+            if res_idx > 0:
+                c_r = self.cum_strides[res_idx]
+                target_len = L_dec // c_r + 1
+                dec_ctx = dec_ctx[:, :target_len, :]
+                if self.config.use_unet_skips:
+                    skip_enc = skips_enc[res_idx]
+                    if dec_start_bb == 0:
+                        bos_s = self.mid_skip_bos[mid_idx].expand(B, 1, -1)
+                        skip_ext = torch.cat([bos_s, skip_enc], dim=1)
+                    else:
+                        enc_start_r = enc_start_tok // c_r
+                        dec_start_r = dec_start_tok // c_r
+                        off_r = (dec_start_r - 1) - enc_start_r
+                        skip_ext = skip_enc[:, off_r : off_r + target_len, :]
+                    gate = torch.sigmoid(self.mid_skip_gates[mid_idx](torch.cat([dec_ctx, skip_ext], dim=-1)))
+                    dec_ctx = dec_ctx + gate * skip_ext
+                    mid_idx += 1
+
+        dec_ctx = dec_ctx[:, 1 : L_dec + 1, :]
+        patch_pos = self.patch_pos_emb.repeat(1, M_dec + 1, 1)[:, 1 : L_dec + 1, :]
+        dec_ctx = dec_ctx + patch_pos
+
+        fine_off = dec_start_tok - enc_start_tok
+        fine_src = (
+            skips_enc[0][:, fine_off : fine_off + L_dec, :]
+            if self.config.use_unet_skips
+            else x_win[:, fine_off : fine_off + L_dec, :]
+        )
+        gate = torch.sigmoid(self.fuse_gate(torch.cat([dec_ctx, fine_src], dim=-1)))
+        fused = dec_ctx + gate * fine_src
+
+        y = self.dec_post(fused, pos_offset=dec_start_tok)
+        last_idx = (T - 1) - dec_start_tok
+        return self.ln_f(y[:, last_idx : last_idx + 1, :])
 
     def forward_from_embeddings(
         self,
@@ -297,17 +482,8 @@ class LearnedTokenizerModel(LearnedTokenizerPreTrainedModel, BaseModelMixin):
         M = L // S
 
         # 1) Strictly causal multi-stage encoder
-        h = self.enc_pre(x_in)
-        skips = [h]
+        h, skips = self._encode_strided(x_in)
         n_stages = len(self.down_stages)
-        for idx, stage in enumerate(self.down_stages):
-            h = stage(h)
-            if idx < n_stages - 1:
-                skips.append(h)
-
-        if self.direct_concat_proj is not None and self.direct_concat_norm is not None:
-            raw_cat = x_in.reshape(B, M, S * C)
-            h = h + self.direct_concat_norm(self.direct_concat_proj(raw_cat))
 
         # 2) Native Transformer backbone at compressed resolution M = L // S
         # Note: if attention_mask is passed at fine resolution, pool causally (any valid token)
@@ -368,10 +544,6 @@ class LearnedTokenizerModel(LearnedTokenizerPreTrainedModel, BaseModelMixin):
         )
         assert input_ids is not None
 
-        x_emb = self.wte(input_ids)
-        x_emb = self.embedding_dropout(x_emb)
-        if self.m_emb is not None:
-            x_emb = x_emb * self.m_emb
-
+        x_emb = self._embed_tokens(input_ids)
         hidden_states = self.forward_from_embeddings(x_emb, attention_mask=attention_mask)
         return BaseModelOutputWithPast(last_hidden_state=hidden_states, past_key_values=None)

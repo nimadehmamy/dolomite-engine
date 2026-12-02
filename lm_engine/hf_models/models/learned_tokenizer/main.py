@@ -7,10 +7,35 @@ from __future__ import annotations
 import torch
 import torch.nn.functional as F
 
+from ...cache import GenerationCache
 from ...mixins import CausalLMModelMixin
 from ...modeling_utils import ParameterizedLinear
 from .base import LearnedTokenizerModel, LearnedTokenizerPreTrainedModel
 from .config import LearnedTokenizerConfig
+
+
+def _sample_next_token(
+    lm_logits: torch.Tensor,
+    temperature: float,
+    top_k: int | None,
+    top_p: float | None,
+) -> torch.Tensor:
+    if temperature == 0:
+        return lm_logits.argmax(dim=-1, keepdim=True)
+    lm_logits = lm_logits / temperature
+    if top_k is not None and top_k < lm_logits.size(-1):
+        thresh = lm_logits.topk(k=top_k)[0][:, -1:]
+        lm_logits = lm_logits.masked_fill(lm_logits < thresh, -float("inf"))
+    if top_p is not None:
+        sorted_logits, sorted_idx = lm_logits.sort(descending=True)
+        cum_probs = F.softmax(sorted_logits, dim=-1).cumsum(dim=-1)
+        remove = cum_probs > top_p
+        remove[..., 1:] = remove[..., :-1].clone()
+        remove[..., 0] = False
+        mask = remove.scatter(1, sorted_idx, remove)
+        lm_logits = lm_logits.masked_fill(mask, -float("inf"))
+    probs = F.softmax(lm_logits, dim=-1)
+    return torch.multinomial(probs, num_samples=1)
 
 
 class LearnedTokenizerForCausalLM(LearnedTokenizerPreTrainedModel, CausalLMModelMixin):
@@ -41,7 +66,14 @@ class LearnedTokenizerForCausalLM(LearnedTokenizerPreTrainedModel, CausalLMModel
         eos_token_id: int | list[int] | None = None,
         **kwargs,
     ) -> torch.Tensor:
-        """Full-prefix autoregressive generation (compatible with lm-eval-harness generate_until)."""
+        """Exact KV-cached autoregressive generation (compatible with lm-eval-harness generate_until).
+
+        Uses `GenerationCache` for the compressed Transformer backbone plus exact bounded
+        local receptive-field suffix windows for `enc_pre` / `down_stages` / `up_stages` / `dec_post`.
+        For strided models (`total_stride = S > 1`), the backbone is invoked ONLY once every `S`
+        generated tokens (`1` cached query step); the intermediate `S - 1` tokens run ONLY the
+        lightweight local decoder over a bounded suffix window.
+        """
         pad_token_id = kwargs.pop("pad_token_id", self.generation_config.pad_token_id)
         if eos_token_id is None:
             eos_token_id = self.generation_config.eos_token_id
@@ -49,7 +81,9 @@ class LearnedTokenizerForCausalLM(LearnedTokenizerPreTrainedModel, CausalLMModel
             pad_token_id = eos_token_id[0] if isinstance(eos_token_id, (list, tuple)) else eos_token_id
         if pad_token_id is None:
             pad_token_id = 0
-        kwargs.pop("use_cache", None)
+        use_cache = kwargs.pop("use_cache", True)
+        if use_cache is None:
+            use_cache = True
         if "do_sample" in kwargs:
             if kwargs.pop("do_sample") and temperature == 0:
                 temperature = 1.0
@@ -61,6 +95,9 @@ class LearnedTokenizerForCausalLM(LearnedTokenizerPreTrainedModel, CausalLMModel
                 max_new_tokens = max(0, int(max_length) - input_ids.size(1))
             else:
                 max_new_tokens = 20
+        max_new_tokens = int(max_new_tokens)
+        if max_new_tokens <= 0:
+            return input_ids
 
         if eos_token_id is None:
             eos_ids: list[int] = []
@@ -70,33 +107,102 @@ class LearnedTokenizerForCausalLM(LearnedTokenizerPreTrainedModel, CausalLMModel
             eos_ids = [int(x) for x in eos_token_id]
 
         generated = input_ids
-        B = generated.size(0)
+        B, T0 = generated.shape
         finished = torch.zeros(B, dtype=torch.bool, device=generated.device)
-        max_ctx = self.config.max_position_embeddings * self.config.total_stride
+        tr = self.transformer
+        S = tr.total_stride
+        max_ctx = self.config.max_position_embeddings * S
 
-        for _ in range(int(max_new_tokens)):
-            cur_in = generated[:, -max_ctx:] if generated.size(1) > max_ctx else generated
-            cur_am = attention_mask[:, -max_ctx:] if (attention_mask is not None and attention_mask.size(1) > max_ctx) else attention_mask
-            out = self(input_ids=cur_in, attention_mask=cur_am, use_cache=False)
-            lm_logits = out.logits[:, -1, :]
-            if temperature == 0:
-                next_token = lm_logits.argmax(dim=-1, keepdim=True)
+        # Fall back to uncached sliding-window generation if explicitly requested or prompt > max_ctx
+        if (not use_cache) or (T0 > max_ctx):
+            for _ in range(max_new_tokens):
+                cur_in = generated[:, -max_ctx:] if generated.size(1) > max_ctx else generated
+                cur_am = (
+                    attention_mask[:, -max_ctx:]
+                    if (attention_mask is not None and attention_mask.size(1) > max_ctx)
+                    else attention_mask
+                )
+                out = self(input_ids=cur_in, attention_mask=cur_am, use_cache=False)
+                next_token = _sample_next_token(out.logits[:, -1, :], temperature, top_k, top_p)
+                if eos_ids:
+                    next_token = torch.where(
+                        finished.unsqueeze(-1),
+                        torch.full_like(next_token, int(pad_token_id)),
+                        next_token,
+                    )
+                generated = torch.cat([generated, next_token], dim=-1)
+                if attention_mask is not None:
+                    attention_mask = torch.cat(
+                        [attention_mask, (~finished).to(attention_mask.dtype).unsqueeze(-1)],
+                        dim=-1,
+                    )
+                if eos_ids:
+                    hit_eos = torch.zeros(B, dtype=torch.bool, device=generated.device)
+                    for eid in eos_ids:
+                        hit_eos |= next_token.squeeze(-1) == eid
+                    finished |= hit_eos
+                    if finished.all():
+                        break
+                if stopping_criteria is not None:
+                    stop_res = stopping_criteria(generated, None)
+                    if isinstance(stop_res, torch.Tensor):
+                        if stop_res.all().item():
+                            break
+                    elif stop_res:
+                        break
+            return generated
+
+        # ---- Exact KV-cached path (S == 1 and S > 1) ----
+        bb_cache = GenerationCache(self.config)
+        enc_lb, dec_lb = tr._get_local_lookbacks()
+        x_emb0 = tr._embed_tokens(generated)
+        cache_active = True
+
+        if S == 1:
+            h_local0 = tr.enc_pre(x_emb0)
+            z0 = tr.to_backbone(h_local0)
+            h_bb0 = tr._run_backbone(z0, attention_mask=attention_mask, past_key_values=bb_cache)
+            dec_in0 = tr.from_backbone(h_bb0) + h_local0
+            x_keep = enc_lb + 1 if enc_lb > 0 else 0
+            d_keep = dec_lb + 1
+            x_buf = x_emb0[:, -x_keep:, :] if x_keep > 0 else None
+            dec_in_buf = dec_in0[:, -d_keep:, :]
+            dec_off = max(0, T0 - dec_in_buf.size(1))
+            y_last = tr.dec_post(dec_in_buf, pos_offset=dec_off)[:, -1:, :] if dec_lb > 0 else dec_in_buf[:, -1:, :]
+            lm_logits = self.get_lm_logits(tr.ln_f(y_last))[:, 0, :]
+        else:
+            enc_lb_bb, dec_lb_bb = enc_lb, dec_lb
+            h_bb_keep = dec_lb_bb + 2
+            x_keep_tok = (dec_lb_bb + enc_lb_bb + 2) * S
+            M0 = T0 // S
+            if M0 > 0:
+                z0, _ = tr._encode_strided(x_emb0[:, : M0 * S, :])
+                bb_am = (
+                    attention_mask[:, : M0 * S].view(B, M0, S).amax(dim=-1)
+                    if attention_mask is not None
+                    else None
+                )
+                h_bb0 = tr._run_backbone(z0, attention_mask=bb_am, past_key_values=bb_cache)
+                h_bb_buf_start = max(0, M0 - h_bb_keep)
+                h_bb_buf = h_bb0[:, h_bb_buf_start:, :]
             else:
-                lm_logits = lm_logits / temperature
-                if top_k is not None and top_k < lm_logits.size(-1):
-                    thresh = lm_logits.topk(k=top_k)[0][:, -1:]
-                    lm_logits = lm_logits.masked_fill(lm_logits < thresh, -float("inf"))
-                if top_p is not None:
-                    sorted_logits, sorted_idx = lm_logits.sort(descending=True)
-                    cum_probs = F.softmax(sorted_logits, dim=-1).cumsum(dim=-1)
-                    remove = cum_probs > top_p
-                    remove[..., 1:] = remove[..., :-1].clone()
-                    remove[..., 0] = False
-                    mask = remove.scatter(1, sorted_idx, remove)
-                    lm_logits = lm_logits.masked_fill(mask, -float("inf"))
-                probs = F.softmax(lm_logits, dim=-1)
-                next_token = torch.multinomial(probs, num_samples=1)
+                bb_am = (
+                    torch.empty((B, 0), dtype=attention_mask.dtype, device=generated.device)
+                    if attention_mask is not None
+                    else None
+                )
+                h_bb_buf_start = 0
+                h_bb_buf = torch.empty((B, 0, tr.embed_dim), dtype=x_emb0.dtype, device=x_emb0.device)
 
+            x_emb_buf_start = max(0, T0 - x_keep_tok)
+            x_emb_buf = x_emb0[:, x_emb_buf_start:, :]
+            h_last = tr._decode_strided_suffix(
+                h_bb_buf, h_bb_buf_start, x_emb_buf, x_emb_buf_start, T0, enc_lb_bb, dec_lb_bb
+            )
+            lm_logits = self.get_lm_logits(h_last)[:, 0, :]
+
+        for step in range(max_new_tokens):
+            next_token = _sample_next_token(lm_logits, temperature, top_k, top_p)
             if eos_ids:
                 next_token = torch.where(
                     finished.unsqueeze(-1),
@@ -124,4 +230,64 @@ class LearnedTokenizerForCausalLM(LearnedTokenizerPreTrainedModel, CausalLMModel
                         break
                 elif stop_res:
                     break
+
+            if step + 1 == max_new_tokens:
+                break
+
+            T = generated.size(1)
+            if cache_active and T > max_ctx:
+                cache_active = False
+
+            if not cache_active:
+                cur_in = generated[:, -max_ctx:]
+                cur_am = attention_mask[:, -max_ctx:] if attention_mask is not None else None
+                out = self(input_ids=cur_in, attention_mask=cur_am, use_cache=False)
+                lm_logits = out.logits[:, -1, :]
+                continue
+
+            x_new = tr._embed_tokens(next_token)
+            if S == 1:
+                if enc_lb > 0:
+                    x_buf = torch.cat([x_buf, x_new], dim=1)[:, -x_keep:, :]
+                    h_local_new = tr.enc_pre(x_buf, pos_offset=T - x_buf.size(1))[:, -1:, :]
+                else:
+                    h_local_new = x_new
+                z_new = tr.to_backbone(h_local_new)
+                h_bb_new = tr._run_backbone(z_new, attention_mask=attention_mask, past_key_values=bb_cache)
+                dec_in_new = tr.from_backbone(h_bb_new) + h_local_new
+                if dec_lb > 0:
+                    dec_in_buf = torch.cat([dec_in_buf, dec_in_new], dim=1)[:, -d_keep:, :]
+                    y_last = tr.dec_post(dec_in_buf, pos_offset=T - dec_in_buf.size(1))[:, -1:, :]
+                else:
+                    y_last = dec_in_new
+                lm_logits = self.get_lm_logits(tr.ln_f(y_last))[:, 0, :]
+            else:
+                x_emb_buf = torch.cat([x_emb_buf, x_new], dim=1)
+                if x_emb_buf.size(1) > x_keep_tok:
+                    drop = x_emb_buf.size(1) - x_keep_tok
+                    x_emb_buf = x_emb_buf[:, drop:, :]
+                    x_emb_buf_start += drop
+
+                if T % S == 0:
+                    M_complete = T // S
+                    enc_start_bb = max(0, (M_complete - 1) - enc_lb_bb)
+                    enc_start_tok = enc_start_bb * S
+                    x_chunk_win = x_emb_buf[:, enc_start_tok - x_emb_buf_start : T - x_emb_buf_start, :]
+                    z_win, _ = tr._encode_strided(x_chunk_win, pos_offset=enc_start_tok)
+                    z_new = z_win[:, -1:, :]
+                    if bb_am is not None:
+                        new_bb_am = attention_mask[:, T - S : T].amax(dim=-1, keepdim=True)
+                        bb_am = torch.cat([bb_am, new_bb_am], dim=1)
+                    h_bb_new = tr._run_backbone(z_new, attention_mask=bb_am, past_key_values=bb_cache)
+                    h_bb_buf = torch.cat([h_bb_buf, h_bb_new], dim=1)
+                    if h_bb_buf.size(1) > h_bb_keep:
+                        drop_bb = h_bb_buf.size(1) - h_bb_keep
+                        h_bb_buf = h_bb_buf[:, drop_bb:, :]
+                        h_bb_buf_start += drop_bb
+
+                h_last = tr._decode_strided_suffix(
+                    h_bb_buf, h_bb_buf_start, x_emb_buf, x_emb_buf_start, T, enc_lb_bb, dec_lb_bb
+                )
+                lm_logits = self.get_lm_logits(h_last)[:, 0, :]
+
         return generated
