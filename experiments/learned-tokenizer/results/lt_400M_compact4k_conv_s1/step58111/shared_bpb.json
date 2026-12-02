@@ -8,8 +8,8 @@
   "total_bytes": 2011225,
   "total_tokens": 668228,
   "bytes_per_token": 3.0097885751569824,
-  "eval_seconds": 30.837464768905193,
-  "throughput_kb_per_sec": 63.69158193714347,
+  "eval_seconds": 30.583489841781557,
+  "throughput_kb_per_sec": 64.22049688323233,
   "per_domain": {
     "math": {
       "bpb": 0.39987073165726167,

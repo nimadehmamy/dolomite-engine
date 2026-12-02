@@ -1,4 +1,4 @@
-== Avg11 aggregate from /u/ndehmamy/Code/dolomite-engine/experiments/learned-tokenizer/results/lt_400M_bpe_cl100k/step61070/harness_results_2026-12-01T13-42-11.129139.json ==
+== Avg11 aggregate from /proj/dmfexp/nima/Code/dolomite-engine/experiments/learned-tokenizer/results/lt_400M_bpe_cl100k/step61070/harness_results_2026-12-01T13-42-11.129139.json ==
   Avg11      = 49.69   (11-task mean, paper tab:scaling recipe)
   MMLU       = 26.05   (separate, acc)
   GSM8K-CoT  = 3.79   (separate, flexible-extract)

@@ -1,7 +1,7 @@
-== Avg11 aggregate from /u/ndehmamy/Code/dolomite-engine/experiments/learned-tokenizer/results/lt_400M_compact4k_conv_s1/step58111/harness_results_2026-12-01T21-27-31.613751.json ==
+== Avg11 aggregate from /proj/dmfexp/nima/Code/dolomite-engine/experiments/learned-tokenizer/results/lt_400M_compact4k_conv_s1/step58111/harness_results_2026-12-02T05-07-50.449562.json ==
   Avg11      = 52.44   (11-task mean, paper tab:scaling recipe)
   MMLU       = 28.39   (separate, acc)
-  GSM8K-CoT  = 0.00   (separate, flexible-extract)
+  GSM8K-CoT  = 9.02   (separate, flexible-extract)
   WikiText   = 23.71 word-PPL
 
   task             metric      value

@@ -1,0 +1,18 @@
+== Avg11 aggregate from /proj/dmfexp/nima/Code/dolomite-engine/experiments/learned-tokenizer/results/lt_400M_compact4k_s4_pyramid_8g32B/step58111/harness_results_2026-12-02T05-14-09.673267.json ==
+  Avg11      = 44.97   (11-task mean, paper tab:scaling recipe)
+  MMLU       = 25.47   (separate, acc)
+  GSM8K-CoT  = 2.73   (separate, flexible-extract)
+  WikiText   = 48.38 word-PPL
+
+  task             metric      value
+  arc_challenge    acc_norm    27.82
+  arc_easy         acc_norm    48.74
+  hellaswag        acc_norm    35.93
+  openbookqa       acc_norm    30.20
+  piqa             acc_norm    63.28
+  sciq             acc_norm    74.20
+  boolq            acc         55.29
+  copa             acc         58.00
+  winogrande       acc         50.67
+  race             acc         26.99
+  lambada_openai   acc         23.60
