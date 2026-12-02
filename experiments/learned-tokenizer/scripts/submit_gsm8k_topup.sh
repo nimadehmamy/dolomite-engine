@@ -7,8 +7,8 @@
 #        experiments/learned-tokenizer/scripts/submit_gsm8k_topup.sh --all-missing [partition=gpu-mid] [qos=""] [batch_size=8]
 #        experiments/learned-tokenizer/scripts/submit_gsm8k_topup.sh --dry-run --all-missing gpu-mid burst
 #
-#   2) Submit for a specific checkpoint (optionally overriding max_gen_toks, e.g. 1024 for byte models!):
-#        experiments/learned-tokenizer/scripts/submit_gsm8k_topup.sh <save_path> [step=latest] [partition=gpu-low] [qos=burst] [batch_size=8] [max_gen_toks=256]
+#   2) Submit for a specific checkpoint (optionally overriding max_gen_toks and gpus, e.g. 1024 bytes on 8x gpu-high!):
+#        experiments/learned-tokenizer/scripts/submit_gsm8k_topup.sh <save_path> [step=latest] [partition=gpu-low] [qos=burst] [batch_size=8] [max_gen_toks=256] [gpus=1]
 
 set -euo pipefail
 
@@ -27,16 +27,27 @@ submit_one() {
     local save_path="$1"
     local step="${2:-latest}"
     local partition="${3:-gpu-low}"
-    local qos="${4:-burst}"
+    local qos="${4-}"
     local batch_size="${5:-8}"
     local max_gen_toks="${6:-256}"
+    local gpus="${7:-1}"
+    if [[ "$#" -lt 4 && "$partition" == "gpu-low" ]]; then
+        qos="burst"
+    fi
     local arm
     arm=$(basename "$save_path")
     local job_name="gsm_${arm}"
     local walltime="01:30:00"
+    local mem="64G"
+    local cpus=16
     if [[ "$max_gen_toks" != "256" ]]; then
         job_name="gsm${max_gen_toks}_${arm}"
         walltime="02:30:00"
+    fi
+    if [[ "$gpus" -gt 1 ]]; then
+        mem="256G"
+        cpus=$((gpus * 8))
+        walltime="01:00:00"
     fi
 
     local extra_args=()
@@ -45,24 +56,24 @@ submit_one() {
     fi
 
     if [[ "$DRY_RUN" -eq 1 ]]; then
-        echo "[DRY-RUN] sbatch --account=slurm_grp_ebm --partition=${partition} --job-name=${job_name} --gres=gpu:1 --cpus-per-task=16 --mem=64G --time=${walltime} ${extra_args[*]:-} ${SBATCH_SCRIPT} ${save_path} ${step} ${batch_size} ${max_gen_toks}"
+        echo "[DRY-RUN] sbatch --account=slurm_grp_ebm --partition=${partition} --job-name=${job_name} --gres=gpu:${gpus} --cpus-per-task=${cpus} --mem=${mem} --time=${walltime} ${extra_args[*]:-} ${SBATCH_SCRIPT} ${save_path} ${step} ${batch_size} ${max_gen_toks} ${gpus}"
         return 0
     fi
 
-    echo "Submitting GSM8K top-up ${job_name} (step=${step}, partition=${partition}${qos:+, qos=${qos}}, bs=${batch_size}, max_gen_toks=${max_gen_toks})"
+    echo "Submitting GSM8K top-up ${job_name} (step=${step}, gpus=${gpus}, partition=${partition}${qos:+, qos=${qos}}, bs=${batch_size}, max_gen_toks=${max_gen_toks})"
     sbatch \
         --account=slurm_grp_ebm \
         --partition="$partition" \
         --job-name="$job_name" \
         --nodes=1 \
-        --gres=gpu:1 \
-        --cpus-per-task=16 \
-        --mem=64G \
+        --gres="gpu:${gpus}" \
+        --cpus-per-task="$cpus" \
+        --mem="$mem" \
         --time="$walltime" \
         --output="${HOME}/slurm_logs/%x_%j.out" \
         --error="${HOME}/slurm_logs/%x_%j.err" \
         "${extra_args[@]}" \
-        "$SBATCH_SCRIPT" "$save_path" "$step" "$batch_size" "$max_gen_toks"
+        "$SBATCH_SCRIPT" "$save_path" "$step" "$batch_size" "$max_gen_toks" "$gpus"
 }
 
 if [[ "${1:-}" == "--all-missing" ]]; then
@@ -126,10 +137,17 @@ PY
     exit 0
 fi
 
-SAVE_PATH=${1:?Usage: $0 [--dry-run] --all-missing [partition] [qos] [bs]  OR  $0 <save_path> [step=latest] [partition=gpu-low] [qos=burst] [bs=8] [max_gen_toks=256]}
+SAVE_PATH=${1:?Usage: $0 [--dry-run] --all-missing [partition] [qos] [bs]  OR  $0 <save_path> [step=latest] [partition=gpu-low] [qos=""] [bs=8] [max_gen_toks=256] [gpus=1]}
 STEP=${2:-latest}
 PARTITION=${3:-gpu-low}
-QOS=${4:-burst}
+if [[ "$#" -ge 4 ]]; then
+    QOS="$4"
+elif [[ "$PARTITION" == "gpu-low" ]]; then
+    QOS="burst"
+else
+    QOS=""
+fi
 BATCH_SIZE=${5:-8}
 MAX_GEN_TOKS=${6:-256}
-submit_one "$SAVE_PATH" "$STEP" "$PARTITION" "$QOS" "$BATCH_SIZE" "$MAX_GEN_TOKS"
+GPUS=${7:-1}
+submit_one "$SAVE_PATH" "$STEP" "$PARTITION" "$QOS" "$BATCH_SIZE" "$MAX_GEN_TOKS" "$GPUS"

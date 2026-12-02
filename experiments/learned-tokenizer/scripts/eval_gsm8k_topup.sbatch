@@ -18,15 +18,16 @@
 # avg11_summary.txt + git-trackable results/ mirror, and logs eval/gsm8k* to W&B.
 #
 # Usage:
-#   sbatch eval_gsm8k_topup.sbatch <save_path> [step=latest] [batch_size=8] [max_gen_toks=256]
+#   sbatch eval_gsm8k_topup.sbatch <save_path> [step=latest] [batch_size=8] [max_gen_toks=256] [gpus=1]
 
 set -uo pipefail
 unset TMPDIR TEMP TMP
 
-SAVE_PATH=${1:?Usage: $0 <save_path> [step=latest] [batch_size=8] [max_gen_toks=256]}
+SAVE_PATH=${1:?Usage: $0 <save_path> [step=latest] [batch_size=8] [max_gen_toks=256] [gpus=1]}
 STEP_ARG=${2:-latest}
 BATCH_SIZE=${3:-8}
 MAX_GEN_TOKS=${4:-256}
+NUM_GPUS=${5:-1}
 
 REPO="${REPO_ROOT:-${SLURM_SUBMIT_DIR:-/proj/dmfexp/nima/Code/dolomite-engine}}"
 if [[ ! -d "${REPO}/lm_engine" ]]; then
@@ -104,16 +105,29 @@ if [[ "${MAX_GEN_TOKS}" != "256" ]]; then
     GEN_KWARGS_ARGS=(--gen_kwargs "max_gen_toks=${MAX_GEN_TOKS}")
 fi
 
-echo "=== [${ARM_NAME}] Running KV-cached gsm8k,gsm8k_cot (max_length=${MAX_LEN}, batch_size=${BATCH_SIZE}, max_gen_toks=${MAX_GEN_TOKS})"
-python "${LT_SD}/eval_harness_lt.py" \
-    --model hf \
-    --model_args "pretrained=${UNSHARDED},dtype=bfloat16,trust_remote_code=True,max_length=${MAX_LEN}" \
-    --tasks "gsm8k,gsm8k_cot" \
-    --device cuda:0 \
-    --batch_size "${BATCH_SIZE}" \
-    --trust_remote_code \
-    "${GEN_KWARGS_ARGS[@]}" \
-    --output_path "${TOPUP_DIR}/topup_gsm8k.json" || { echo "FATAL: gsm8k top-up failed"; exit 1; }
+echo "=== [${ARM_NAME}] Running KV-cached gsm8k,gsm8k_cot (gpus=${NUM_GPUS}, max_length=${MAX_LEN}, batch_size=${BATCH_SIZE}, max_gen_toks=${MAX_GEN_TOKS})"
+if [[ "${NUM_GPUS}" -gt 1 ]]; then
+    MAIN_PORT=$((29500 + (${SLURM_JOB_ID:-1234} % 1000)))
+    accelerate launch --num_processes="${NUM_GPUS}" --main_process_port="${MAIN_PORT}" \
+        "${LT_SD}/eval_harness_lt.py" \
+        --model hf \
+        --model_args "pretrained=${UNSHARDED},dtype=bfloat16,trust_remote_code=True,max_length=${MAX_LEN}" \
+        --tasks "gsm8k,gsm8k_cot" \
+        --batch_size "${BATCH_SIZE}" \
+        --trust_remote_code \
+        "${GEN_KWARGS_ARGS[@]}" \
+        --output_path "${TOPUP_DIR}/topup_gsm8k.json" || { echo "FATAL: multi-GPU gsm8k top-up failed"; exit 1; }
+else
+    python "${LT_SD}/eval_harness_lt.py" \
+        --model hf \
+        --model_args "pretrained=${UNSHARDED},dtype=bfloat16,trust_remote_code=True,max_length=${MAX_LEN}" \
+        --tasks "gsm8k,gsm8k_cot" \
+        --device cuda:0 \
+        --batch_size "${BATCH_SIZE}" \
+        --trust_remote_code \
+        "${GEN_KWARGS_ARGS[@]}" \
+        --output_path "${TOPUP_DIR}/topup_gsm8k.json" || { echo "FATAL: gsm8k top-up failed"; exit 1; }
+fi
 
 mkdir -p "${RESULTS_MIRROR}"
 if [[ "${MAX_GEN_TOKS}" != "256" ]]; then
