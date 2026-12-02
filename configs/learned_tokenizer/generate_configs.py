@@ -152,10 +152,10 @@ def main() -> None:
     BPT_C4K = 3.3260
     BPT_BYTES = 1.0000
 
-    # Exact byte-matched milestones corresponding to [4, 8, 16, 24, 32]B cl100k tokens
-    # (= [19.0, 38.0, 76.0, 114.0, 152.0] GB raw UTF-8 text; final milestone nudged -0.05B so floor hits last step)
-    def byte_matched_milestones(bpt: float, total_tokens_b: float) -> list[float]:
-        cl100k_milestones = [4.0, 8.0, 16.0, 24.0, 32.0]
+    # Exact byte-matched milestones corresponding to [4, 8, 16, 24, 28, 32]B cl100k tokens
+    # (= [19.0, 38.0, 76.0, 114.0, 133.0, 152.0] GB raw UTF-8 text; 28B sits right before the final 10% WSD cooldown!)
+    def byte_matched_milestones(bpt: float, total_tokens_b: float, include_pre_decay: bool = False) -> list[float]:
+        cl100k_milestones = [4.0, 8.0, 16.0, 24.0, 28.0, 32.0] if include_pre_decay else [4.0, 8.0, 16.0, 24.0, 32.0]
         ms = [round(m * BPT_CL100K / bpt, 2) for m in cl100k_milestones]
         ms[-1] = min(ms[-1], round(total_tokens_b - 0.05, 2))
         return ms
@@ -636,6 +636,208 @@ def main() -> None:
             warmup_steps=2000,
             decay_steps=max(2000, steps_byte_s4 // 10),
             token_milestones_b=byte_matched_milestones(BPT_BYTES, steps_byte_s4 * n_gpus * 4 * 4 * 16384 / 1e9),
+        ),
+    )
+
+    # =========================================================================
+    # WAVE 3: Heavy Local-Decoder Context Compression & Main Paper Baselines
+    # Every Wave 3 arm saves a pre-decay 28B WSD milestone (before the 10% cooldown)
+    # so any winning arm can be seamlessly extended to 64B/100B+ at full peak LR!
+    # =========================================================================
+    c4k_ms_wsd = byte_matched_milestones(BPT_C4K, steps_c4k_s2 * n_gpus * 6 * 2 * 8192 / 1e9, include_pre_decay=True)
+    cl100k_ms_wsd = byte_matched_milestones(BPT_CL100K, steps_cl100k * n_gpus * 4 * 4 * 4096 / 1e9, include_pre_decay=True)
+
+    # --- W3-1) Compact-4k s=2 Heavy Local Decoder (dec_post_layers=6, 22L backbone, 404.57M) ---
+    sm, mlp = make_backbone_blocks(22)
+    m_c4k_s2_hd = dict(m_c4k_s2, num_layers=22, dec_post_layers=6, sequence_mixer_blocks=sm, mlp_blocks=mlp)
+    write_yaml(
+        OUT_DIR / "lt_400M_compact4k_s2_heavydec_32B.yml",
+        *build_h100_config(
+            name="lt_400M_compact4k_s2_heavydec_32B",
+            comment=(
+                "Wave 3 Heavy-Decoder Context Compression: Compact-4k Stride-2 Hybrid U-Net with dec_post_layers=6 (22L backbone, 404.57M).\n"
+                "Tests whether deeper local intra-chunk decoding closes the s=2 compression gap at 1.37x KV-cache compression!\n"
+                f"8x GPU: mbs=6 x ga=2 x 8192 pcs = 786,432 pcs/step x {steps_c4k_s2} steps = 152.0 GB UTF-8 (32B cl100k-eq, WSD 28B pre-decay milestone)."
+            ),
+            model_cfg=m_c4k_s2_hd,
+            tokenizer_name="tokenizers/compact4k",
+            dataset_entry=retok_ds("compact4k", seq_len=8192, c4k_json="tokenizers/compact4k/compact4k_vocab.json"),
+            micro_batch_size=6,
+            grad_accum=2,
+            num_steps=steps_c4k_s2,
+            warmup_steps=2000,
+            decay_steps=max(2000, steps_c4k_s2 // 10),
+            token_milestones_b=c4k_ms_wsd,
+        ),
+    )
+
+    # --- W3-2) Compact-4k s=(2,2) Heavy Local Decoder (dec_post_layers=6, stage_post_layers=2, 19L backbone, ~395M) ---
+    sm, mlp = make_backbone_blocks(19)
+    m_c4k_s4_hd = dict(
+        m_c4k_s4_cont,
+        num_layers=19,
+        stage_post_layers=2,
+        dec_post_layers=6,
+        sequence_mixer_blocks=sm,
+        mlp_blocks=mlp,
+    )
+    write_yaml(
+        OUT_DIR / "lt_400M_compact4k_s4_heavydec_32B.yml",
+        *build_h100_config(
+            name="lt_400M_compact4k_s4_heavydec_32B",
+            comment=(
+                "Wave 3 Heavy-Decoder Pyramid: Compact-4k 2-Stage Pyramid s=(2,2) with dec_post_layers=6, stage_post_layers=2 (19L backbone, ~395M).\n"
+                "2.73x KV-cache compression vs cl100k (~12.0 B/latent on cmix) with 3x deeper local decoder than Wave 1!\n"
+                f"8x GPU: mbs=3 x ga=2 x 16384 pcs = 786,432 pcs/step x {steps_c4k_s4} steps = 152.0 GB UTF-8 (32B cl100k-eq, WSD 28B pre-decay milestone)."
+            ),
+            model_cfg=m_c4k_s4_hd,
+            tokenizer_name="tokenizers/compact4k",
+            dataset_entry=retok_ds("compact4k", seq_len=16384, c4k_json="tokenizers/compact4k/compact4k_vocab.json"),
+            micro_batch_size=3,
+            grad_accum=2,
+            num_steps=steps_c4k_s4,
+            warmup_steps=2000,
+            decay_steps=max(2000, steps_c4k_s4 // 10),
+            token_milestones_b=c4k_ms_wsd,
+        ),
+    )
+
+    # --- W3-3) Pure UTF-8 Byte 3-Stage s=(2,2,2)=8 Heavy-Decoder Pyramid (V=256, 8.0 B/latent = 1.81x KV compression!) ---
+    sm, mlp = make_backbone_blocks(20)
+    m_byte_s8_hd = dict(
+        m_byte_s4,
+        num_layers=20,
+        strides=[2, 2, 2],
+        stage_kernels=[4, 4, 4],
+        stage_post_layers=1,
+        dec_post_layers=6,
+        sequence_mixer_blocks=sm,
+        mlp_blocks=mlp,
+    )
+    steps_byte_s8 = int(round(target_bytes / (n_gpus * 2 * 4 * 32768 * BPT_BYTES)))
+    byte_s8_ms_wsd = byte_matched_milestones(BPT_BYTES, steps_byte_s8 * n_gpus * 2 * 4 * 32768 / 1e9, include_pre_decay=True)
+    write_yaml(
+        OUT_DIR / "lt_400M_byte_s8_heavydec_32B.yml",
+        *build_h100_config(
+            name="lt_400M_byte_s8_heavydec_32B",
+            comment=(
+                "Wave 3 Pure-Byte Compression: 3-Stage UTF-8 Byte Pyramid s=(2,2,2)=8 with dec_post_layers=6 (V=256, 20L backbone, 403.68M).\n"
+                "32,768 raw bytes -> 4,096 backbone latents (8.00 B/latent = 1.81x SMALLER KV cache than cl100k with ZERO tokenizer!).\n"
+                f"8x GPU: mbs=2 x ga=4 x 32768 bytes = 2.10 MB/step x {steps_byte_s8} steps = 152.0 GB UTF-8 (32B cl100k-eq, WSD 28B pre-decay milestone)."
+            ),
+            model_cfg=m_byte_s8_hd,
+            tokenizer_name="tokenizers/utf8_bytes",
+            dataset_entry=retok_ds("bytes", seq_len=32768),
+            micro_batch_size=2,
+            grad_accum=4,
+            num_steps=steps_byte_s8,
+            warmup_steps=2000,
+            decay_steps=max(2000, steps_byte_s8 // 10),
+            token_milestones_b=byte_s8_ms_wsd,
+        ),
+    )
+
+    # --- W3-4) Main Control Baseline A: Factorized cl100k BPE (d_local=512, NO conv, s=1, 21L backbone, ~405M) ---
+    sm, mlp = make_backbone_blocks(21)
+    m_cl100k_fact = {
+        "model_type": "learned_tokenizer",
+        "vocab_size": 100352,
+        "d_local": 512,
+        "hidden_size": 1024,
+        "num_layers": 21,
+        "max_position_embeddings": 4096,
+        "normalization_function": "rmsnorm",
+        "layer_norm_epsilon": 1.0e-5,
+        "position_embedding_type": "rope",
+        "rope_dim": 64,
+        "initializer_range": 0.02,
+        "init_method": "normal",
+        "tie_word_embeddings": True,
+        "bos_token_id": 100257,
+        "eos_token_id": 100257,
+        "pad_token_id": 100256,
+        "strides": [1],
+        "block_type": "conv",
+        "enc_pre_layers": 0,
+        "dec_post_layers": 0,
+        "bytes_per_token": BPT_CL100K,
+        "sequence_mixer_blocks": sm,
+        "mlp_blocks": mlp,
+    }
+    write_yaml(
+        OUT_DIR / "lt_400M_bpe_cl100k_factorized_32B.yml",
+        *build_h100_config(
+            name="lt_400M_bpe_cl100k_factorized_32B",
+            comment=(
+                "Wave 3 Control Baseline A: Factorized cl100k 100k BPE (d_local=512, NO local conv/attn, 21L backbone, ~405M).\n"
+                "Critical ablation isolating freed-backbone-layers (51M emb + 21L) vs our Compact-4k + causal conv tokenizer!\n"
+                f"8x GPU: mbs=4 x ga=4 x 4096 tok = 524,288 tok/step x {steps_cl100k} steps = 152.0 GB UTF-8 (32B cl100k, WSD 28B pre-decay milestone)."
+            ),
+            model_cfg=m_cl100k_fact,
+            tokenizer_name=granite_tok,
+            dataset_entry=native_megatron_ds("lt_400M_bpe_cl100k_factorized_32B", seq_len=4096),
+            micro_batch_size=4,
+            grad_accum=4,
+            num_steps=steps_cl100k,
+            warmup_steps=2000,
+            decay_steps=max(2000, steps_cl100k // 10),
+            token_milestones_b=cl100k_ms_wsd,
+        ),
+    )
+
+    # --- W3-5) Pure Context-Compression on cl100k BPE: s=2 Heavy-Decoder (8.82 B/latent = 2.00x KV compression!) ---
+    sm, mlp = make_backbone_blocks(19)
+    m_cl100k_s2_hd = {
+        "model_type": "learned_tokenizer",
+        "vocab_size": 100352,
+        "d_local": 512,
+        "hidden_size": 1024,
+        "num_layers": 19,
+        "max_position_embeddings": 4096,
+        "normalization_function": "rmsnorm",
+        "layer_norm_epsilon": 1.0e-5,
+        "position_embedding_type": "rope",
+        "rope_dim": 64,
+        "initializer_range": 0.02,
+        "init_method": "normal",
+        "tie_word_embeddings": True,
+        "bos_token_id": 100257,
+        "eos_token_id": 100257,
+        "pad_token_id": 100256,
+        "strides": [2],
+        "stage_kernels": [4],
+        "block_type": "hybrid",
+        "enc_pre_layers": 2,
+        "stage_post_layers": 1,
+        "dec_post_layers": 6,
+        "res_kernel_size": 5,
+        "local_n_heads": 8,
+        "local_window_size": 16,
+        "use_conv_stride": True,
+        "direct_input_concat": True,
+        "use_unet_skips": True,
+        "bytes_per_token": BPT_CL100K,
+        "sequence_mixer_blocks": sm,
+        "mlp_blocks": mlp,
+    }
+    write_yaml(
+        OUT_DIR / "lt_400M_bpe_cl100k_s2_heavydec_32B.yml",
+        *build_h100_config(
+            name="lt_400M_bpe_cl100k_s2_heavydec_32B",
+            comment=(
+                "Wave 3 Pure BPE Context Compression: cl100k 100k BPE + Stride-2 Heavy-Decoder Hybrid U-Net (dec_post_layers=6, 19L backbone, ~407M).\n"
+                "8,192 cl100k tokens -> 4,096 backbone latents (8.82 B/latent = 2.00x KV-cache compression directly on standard BPE!).\n"
+                f"8x GPU: mbs=2 x ga=4 x 8192 tok = 524,288 tok/step x {steps_cl100k} steps = 152.0 GB UTF-8 (32B cl100k, WSD 28B pre-decay milestone)."
+            ),
+            model_cfg=m_cl100k_s2_hd,
+            tokenizer_name=granite_tok,
+            dataset_entry=native_megatron_ds("lt_400M_bpe_cl100k_s2_heavydec_32B", seq_len=8192),
+            micro_batch_size=2,
+            grad_accum=4,
+            num_steps=steps_cl100k,
+            warmup_steps=2000,
+            decay_steps=max(2000, steps_cl100k // 10),
+            token_milestones_b=cl100k_ms_wsd,
         ),
     )
 
