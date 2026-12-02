@@ -919,6 +919,73 @@ def main() -> None:
         ),
     )
 
+    # --- W4-3) Flash-GQA Cross-Attention Pyramid s=2 (21L d=1024 + 4L s=1 W=64/conv Global Cross-Attn, 397.95M) ---
+    sm21, mlp21 = make_backbone_blocks(21)
+    m_c4k_s2_xattn = dict(
+        m_c4k_s2,
+        num_layers=21,
+        stage_dims=[512, 1024],
+        stage_post_layers=1,
+        dec_post_layers=4,
+        local_window_size=64,
+        use_global_cross_attn=True,
+        sequence_mixer_blocks=sm21,
+        mlp_blocks=mlp21,
+    )
+    write_yaml(
+        OUT_DIR / "lt_400M_compact4k_s2_crossattn_32B.yml",
+        *build_h100_config(
+            name="lt_400M_compact4k_s2_crossattn_32B",
+            comment=(
+                "Wave 4 Flash-GQA Cross-Attention Pyramid s=2: Compact-4k s=2, 21L d=1024 global backbone (352.36M) + 4L s=1 W=64/conv Direct Global Cross-Attn (24.53M), 397.95M total.\n"
+                "Eliminates single-vector upsample bottleneck via zero-mask FlashAttention-2 GQA cross-attention over compressed T/2 global KV cache!\n"
+                f"8x GPU: mbs=6 x ga=2 x 8192 pcs = 786,432 pcs/step x {steps_c4k_s2} steps = 152.0 GB UTF-8 (32B cl100k-eq, WSD 28B pre-decay milestone)."
+            ),
+            model_cfg=m_c4k_s2_xattn,
+            tokenizer_name="tokenizers/compact4k",
+            dataset_entry=retok_ds("compact4k", seq_len=8192, c4k_json="tokenizers/compact4k/compact4k_vocab.json"),
+            micro_batch_size=6,
+            grad_accum=2,
+            num_steps=steps_c4k_s2,
+            warmup_steps=2000,
+            decay_steps=max(2000, steps_c4k_s2 // 10),
+            token_milestones_b=c4k_ms_wsd,
+        ),
+    )
+
+    # --- W4-4) Flash-GQA Cross-Attention Pyramid s=(2,2) Slim-Mid (21L d=1024 + 4L s=1 W=64/conv Global Cross-Attn, 405.83M) ---
+    m_c4k_s4_xattn = dict(
+        m_c4k_s4_cont,
+        num_layers=21,
+        stage_dims=[512, 512, 1024],
+        stage_post_layers=1,
+        dec_post_layers=4,
+        local_window_size=64,
+        use_global_cross_attn=True,
+        sequence_mixer_blocks=sm21,
+        mlp_blocks=mlp21,
+    )
+    write_yaml(
+        OUT_DIR / "lt_400M_compact4k_s4_crossattn_32B.yml",
+        *build_h100_config(
+            name="lt_400M_compact4k_s4_crossattn_32B",
+            comment=(
+                "Wave 4 Flash-GQA Cross-Attention Pyramid s=(2,2): Compact-4k s=4, stage_dims=[512,512,1024], 21L d=1024 global backbone (352.36M) + 4L s=1 W=64/conv Direct Global Cross-Attn (24.53M), 405.83M total.\n"
+                "Tests whether direct zero-mask Flash-GQA cross-attention into the T/4 global KV cache (2.73x KV compression) breaks the s=4 pyramid plateau!\n"
+                f"8x GPU: mbs=3 x ga=2 x 16384 pcs = 786,432 pcs/step x {steps_c4k_s4} steps = 152.0 GB UTF-8 (32B cl100k-eq, WSD 28B pre-decay milestone)."
+            ),
+            model_cfg=m_c4k_s4_xattn,
+            tokenizer_name="tokenizers/compact4k",
+            dataset_entry=retok_ds("compact4k", seq_len=16384, c4k_json="tokenizers/compact4k/compact4k_vocab.json"),
+            micro_batch_size=3,
+            grad_accum=2,
+            num_steps=steps_c4k_s4,
+            warmup_steps=2000,
+            decay_steps=max(2000, steps_c4k_s4 // 10),
+            token_milestones_b=c4k_ms_wsd,
+        ),
+    )
+
     # --- 6) Local 4090 Smoke-Test Config (10 steps, FlatMemmapDataset, NO W&B, fast verify) ---
     sm6, mlp6 = make_backbone_blocks(6, hidden_size=512, intermediate_size=1536, num_heads=8)
     smoke_cfg = {
@@ -1095,6 +1162,33 @@ def main() -> None:
         OUT_DIR / "smoke_4090_compact4k_s4_fsq16k_contrastive.yml",
         "12-step local RTX 4090 smoke test of pure-discrete Contrastive FSQ-16k + slim stage_dims=[256,256,384] + dec_post=6.",
         smoke_fsq_con,
+    )
+
+    # Also a 12-step local smoke test for Flash-GQA Global Cross-Attention Pyramid s=(2,2)!
+    smoke_xattn = yaml.safe_load(yaml.safe_dump(smoke_cfg))
+    smoke_xattn["datasets"][0]["class_args"]["sequence_length"] = 1024
+    smoke_xattn["model_args"]["pretrained_config"].update(
+        {
+            "strides": [2, 2],
+            "stage_kernels": [4, 4],
+            "stage_dims": [256, 256, 512],
+            "block_type": "hybrid",
+            "enc_pre_layers": 2,
+            "stage_post_layers": 1,
+            "dec_post_layers": 4,
+            "local_n_heads": 4,
+            "local_window_size": 64,
+            "use_conv_stride": True,
+            "direct_input_concat": True,
+            "use_unet_skips": True,
+            "use_global_cross_attn": True,
+        }
+    )
+    smoke_xattn["save_args"]["save_path"] = "/tmp/dolomite_smoke_c4k_s4_crossattn"
+    write_yaml(
+        OUT_DIR / "smoke_4090_compact4k_s4_crossattn.yml",
+        "12-step local RTX 4090 smoke test of Flash-GQA Global Cross-Attention Pyramid s=(2,2) with torch.compile + FSDP-2.",
+        smoke_xattn,
     )
 
 

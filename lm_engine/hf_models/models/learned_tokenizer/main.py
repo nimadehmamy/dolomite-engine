@@ -11,6 +11,7 @@ from ...cache import GenerationCache
 from ...mixins import CausalLMModelMixin
 from ...modeling_utils import ParameterizedLinear
 from .base import LearnedTokenizerModel, LearnedTokenizerPreTrainedModel
+from .blocks import CausalGlobalCrossAttentionStack
 from .config import LearnedTokenizerConfig
 
 
@@ -194,10 +195,37 @@ class LearnedTokenizerForCausalLM(LearnedTokenizerPreTrainedModel, CausalLMModel
                 h_bb_buf_start = 0
                 h_bb_buf = torch.empty((B, 0, tr.embed_dim), dtype=x_emb0.dtype, device=x_emb0.device)
 
+            use_cross_kv = isinstance(tr.dec_post, CausalGlobalCrossAttentionStack)
+            if use_cross_kv:
+                mem0 = (
+                    torch.cat([tr.bos_latent.expand(B, 1, -1), h_bb0], dim=1)
+                    if M0 > 0
+                    else tr.bos_latent.expand(B, 1, -1)
+                )
+                cross_kvs = [blk.project_kv(mem0, k_start_slot=0) for blk in tr.dec_post.blocks]
+                cross_mem_mask = (
+                    torch.cat(
+                        [torch.ones((B, 1), dtype=torch.bool, device=generated.device), bb_am.to(torch.bool)], dim=1
+                    )
+                    if bb_am is not None
+                    else None
+                )
+            else:
+                cross_kvs = None
+                cross_mem_mask = None
+
             x_emb_buf_start = max(0, T0 - x_keep_tok)
             x_emb_buf = x_emb0[:, x_emb_buf_start:, :]
             h_last = tr._decode_strided_suffix(
-                h_bb_buf, h_bb_buf_start, x_emb_buf, x_emb_buf_start, T0, enc_lb_bb, dec_lb_bb
+                h_bb_buf,
+                h_bb_buf_start,
+                x_emb_buf,
+                x_emb_buf_start,
+                T0,
+                enc_lb_bb,
+                dec_lb_bb,
+                cross_kvs=cross_kvs,
+                cross_mem_mask=cross_mem_mask,
             )
             lm_logits = self.get_lm_logits(h_last)[:, 0, :]
 
@@ -279,6 +307,15 @@ class LearnedTokenizerForCausalLM(LearnedTokenizerPreTrainedModel, CausalLMModel
                         new_bb_am = attention_mask[:, T - S : T].amax(dim=-1, keepdim=True)
                         bb_am = torch.cat([bb_am, new_bb_am], dim=1)
                     h_bb_new = tr._run_backbone(z_new, attention_mask=bb_am, past_key_values=bb_cache)
+                    if use_cross_kv:
+                        for idx_c, blk_c in enumerate(tr.dec_post.blocks):
+                            kn, vn = blk_c.project_kv(h_bb_new, k_start_slot=M_complete)
+                            cross_kvs[idx_c] = (
+                                torch.cat([cross_kvs[idx_c][0], kn], dim=2),
+                                torch.cat([cross_kvs[idx_c][1], vn], dim=2),
+                            )
+                        if cross_mem_mask is not None:
+                            cross_mem_mask = torch.cat([cross_mem_mask, new_bb_am.to(torch.bool)], dim=1)
                     h_bb_buf = torch.cat([h_bb_buf, h_bb_new], dim=1)
                     if h_bb_buf.size(1) > h_bb_keep:
                         drop_bb = h_bb_buf.size(1) - h_bb_keep
@@ -286,7 +323,15 @@ class LearnedTokenizerForCausalLM(LearnedTokenizerPreTrainedModel, CausalLMModel
                         h_bb_buf_start += drop_bb
 
                 h_last = tr._decode_strided_suffix(
-                    h_bb_buf, h_bb_buf_start, x_emb_buf, x_emb_buf_start, T, enc_lb_bb, dec_lb_bb
+                    h_bb_buf,
+                    h_bb_buf_start,
+                    x_emb_buf,
+                    x_emb_buf_start,
+                    T,
+                    enc_lb_bb,
+                    dec_lb_bb,
+                    cross_kvs=cross_kvs,
+                    cross_mem_mask=cross_mem_mask,
                 )
                 lm_logits = self.get_lm_logits(h_last)[:, 0, :]
 

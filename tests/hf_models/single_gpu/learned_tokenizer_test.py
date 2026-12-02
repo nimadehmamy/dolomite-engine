@@ -249,6 +249,20 @@ def main() -> None:
             _make_config(256, 32, 64, 2, strides=[2, 2, 2], block_type="hybrid", local_window_size=4, dec_post_layers=6),
         ),
         (
+            "compact4k_s2_crossattn",
+            {
+                **_make_config(4096, 32, 64, 2, strides=[2], block_type="hybrid", local_window_size=4, dec_post_layers=4),
+                "use_global_cross_attn": True,
+            },
+        ),
+        (
+            "compact4k_s4_crossattn",
+            {
+                **_make_config(4096, 32, 64, 2, strides=[2, 2], block_type="hybrid", local_window_size=4, dec_post_layers=4),
+                "use_global_cross_attn": True,
+            },
+        ),
+        (
             "compact4k_no_unet_s4",
             {
                 **_make_config(256, 32, 64, 2, strides=[2, 2], block_type="conv", dec_post_layers=2),

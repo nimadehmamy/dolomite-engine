@@ -24,6 +24,8 @@ from ...modeling_utils import (
 from ...parameter import mark_parameter_as_no_weight_decay
 from .blocks import (
     CausalConvResBlock,
+    CausalGlobalCrossAttentionBlock,
+    CausalGlobalCrossAttentionStack,
     DownsampleStage,
     LocalCausalAttentionBlock,
     LocalRMSNorm,
@@ -224,19 +226,35 @@ class LearnedTokenizerModel(LearnedTokenizerPreTrainedModel, BaseModelMixin):
             config.normalization_function, config.hidden_size, eps=config.layer_norm_epsilon
         )
 
-        # Local post-decoder stack at raw/piece resolution
-        self.dec_post = LocalResidualStack(
-            dim=config.d_local,
-            n_layers=config.dec_post_layers,
-            block_type=config.block_type,
-            kernel_size=config.res_kernel_size,
-            n_heads=config.local_n_heads,
-            window_size=config.local_window_size,
-            dropout=config.local_dropout,
-            max_seq_len=max_fine_len,
-            std=self.initializer_range,
-            res_std=local_res_std,
-        )
+        # Local post-decoder stack at raw/piece resolution (optionally with direct global cross-attn!)
+        if config.use_global_cross_attn and self.total_stride > 1:
+            self.dec_post: nn.Module = CausalGlobalCrossAttentionStack(
+                d_local=config.d_local,
+                d_global=config.hidden_size,
+                n_layers=config.dec_post_layers,
+                total_stride=self.total_stride,
+                block_type=config.block_type,
+                kernel_size=config.res_kernel_size,
+                n_heads=config.local_n_heads,
+                window_size=config.local_window_size,
+                dropout=config.local_dropout,
+                max_seq_len=max_fine_len,
+                std=self.initializer_range,
+                res_std=local_res_std,
+            )
+        else:
+            self.dec_post = LocalResidualStack(
+                dim=config.d_local,
+                n_layers=config.dec_post_layers,
+                block_type=config.block_type,
+                kernel_size=config.res_kernel_size,
+                n_heads=config.local_n_heads,
+                window_size=config.local_window_size,
+                dropout=config.local_dropout,
+                max_seq_len=max_fine_len,
+                std=self.initializer_range,
+                res_std=local_res_std,
+            )
         self.ln_f = get_normalization_function(
             config.normalization_function, config.d_local, eps=config.layer_norm_epsilon
         )
@@ -270,13 +288,14 @@ class LearnedTokenizerModel(LearnedTokenizerPreTrainedModel, BaseModelMixin):
         return x_emb
 
     @staticmethod
-    def _stack_lookback(stack: LocalResidualStack) -> int:
+    def _stack_lookback(stack: nn.Module) -> int:
         lb = 0
         for blk in stack.blocks:
-            if isinstance(blk, CausalConvResBlock):
-                lb += blk.dwconv.left_pad
-            elif isinstance(blk, LocalCausalAttentionBlock):
-                lb += blk.window_size - 1
+            target = blk.local_block if isinstance(blk, CausalGlobalCrossAttentionBlock) else blk
+            if isinstance(target, CausalConvResBlock):
+                lb += target.dwconv.left_pad
+            elif isinstance(target, LocalCausalAttentionBlock):
+                lb += target.window_size - 1
         return lb
 
     def _get_local_lookbacks(self) -> tuple[int, int]:
@@ -396,6 +415,8 @@ class LearnedTokenizerModel(LearnedTokenizerPreTrainedModel, BaseModelMixin):
         T: int,
         enc_lb_bb: int,
         dec_lb_bb: int,
+        cross_kvs: list[tuple[torch.Tensor, torch.Tensor]] | None = None,
+        cross_mem_mask: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """Decode ONLY the last fine position `T - 1` using bounded suffix windows.
 
@@ -475,7 +496,10 @@ class LearnedTokenizerModel(LearnedTokenizerPreTrainedModel, BaseModelMixin):
         gate = torch.sigmoid(self.fuse_gate(torch.cat([dec_ctx, fine_src], dim=-1)))
         fused = dec_ctx + gate * fine_src
 
-        y = self.dec_post(fused, pos_offset=dec_start_tok)
+        if isinstance(self.dec_post, CausalGlobalCrossAttentionStack):
+            y = self.dec_post(fused, cached_kvs=cross_kvs, mem_mask=cross_mem_mask, pos_offset=dec_start_tok)
+        else:
+            y = self.dec_post(fused, pos_offset=dec_start_tok)
         last_idx = (T - 1) - dec_start_tok
         return self.ln_f(y[:, last_idx : last_idx + 1, :])
 
@@ -531,6 +555,7 @@ class LearnedTokenizerModel(LearnedTokenizerPreTrainedModel, BaseModelMixin):
         # Slicing dec_ctx[:, 1 : L+1] aligns HF position t with p = t + 1, so position t ONLY
         # accesses raw inputs <= ((t+1)//S)*S - 1 <= t (exact 0..S-1 staleness, zero leakage!).
         dec_ctx = torch.cat([self.bos_latent.expand(B, 1, -1), h_bb], dim=1)  # (B, M+1, D)
+        mem_global = dec_ctx
         mid_idx = 0
         for k, stage in enumerate(self.up_stages):
             dec_ctx = stage(dec_ctx)
@@ -556,7 +581,17 @@ class LearnedTokenizerModel(LearnedTokenizerPreTrainedModel, BaseModelMixin):
         gate = torch.sigmoid(self.fuse_gate(torch.cat([dec_ctx, fine_src], dim=-1)))
         fused = dec_ctx + gate * fine_src
 
-        y = self.dec_post(fused)
+        if isinstance(self.dec_post, CausalGlobalCrossAttentionStack):
+            mem_mask = (
+                torch.cat(
+                    [torch.ones((B, 1), dtype=torch.bool, device=x_emb.device), bb_mask.to(torch.bool)], dim=1
+                )
+                if bb_mask is not None
+                else None
+            )
+            y = self.dec_post(fused, mem=mem_global, mem_mask=mem_mask)
+        else:
+            y = self.dec_post(fused)
         if pad_len > 0:
             y = y[:, :T, :]
         out = self.ln_f(y)

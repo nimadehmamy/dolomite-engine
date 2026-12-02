@@ -588,3 +588,207 @@ class UpsampleStage(nn.Module):
         skip = self.skip_proj(x).view(B, M * self.stride, -1)
         h = self.deconv(self.norm(x)) + skip if self.deconv is not None else skip
         return self.post(h, pos_offset=pos_offset * self.stride)
+
+
+class CausalGlobalCrossAttentionBlock(nn.Module):
+    """Strictly causal fine-to-coarse decoder block at s=1 resolution:
+      1. Local causal block (CausalConvResBlock OR LocalCausalAttentionBlock)
+      2. Zero-mask FlashAttention-2 GQA Causal Cross-Attention from fine queries (len L)
+         directly into compressed global memory `mem = [bos_latent, H_global]` (len M + 1),
+         where fine query t attends ONLY to memory slots m <= (t + 1) // S.
+         During training (pos_offset == 0, mem_mask is None), reshaping queries into
+         `(B, H * S, M + 1, hd)` lets SDPA run native `is_causal=True, enable_gqa=True`
+         with ZERO materialized attention mask and ZERO K/V duplication!
+      3. SwiGLU MLP.
+    """
+
+    def __init__(
+        self,
+        d_local: int,
+        d_global: int,
+        total_stride: int,
+        local_block_type: str = "attn",
+        kernel_size: int = 5,
+        n_heads: int = 8,
+        window_size: int = 64,
+        dropout: float = 0.0,
+        max_seq_len: int = 16384,
+        std: float = 0.02,
+        res_std: float = 0.02,
+    ) -> None:
+        super().__init__()
+        while n_heads > 1 and d_local % n_heads != 0:
+            n_heads -= 1
+        self.d_local = d_local
+        self.d_global = d_global
+        self.total_stride = total_stride
+        self.n_heads = n_heads
+        self.head_dim = d_local // n_heads
+
+        if local_block_type == "conv":
+            self.local_block: nn.Module = CausalConvResBlock(
+                dim=d_local, kernel_size=kernel_size, dropout=dropout, std=std, res_std=res_std
+            )
+        else:
+            self.local_block = LocalCausalAttentionBlock(
+                dim=d_local,
+                n_heads=n_heads,
+                window_size=window_size,
+                dropout=dropout,
+                max_seq_len=max_seq_len,
+                std=std,
+                res_std=res_std,
+            )
+
+        self.norm_q = LocalRMSNorm(d_local)
+        self.norm_kv = LocalRMSNorm(d_global)
+        self.q_proj = ParameterizedLinear(d_local, d_local, bias=False, std=std)
+        self.k_proj = ParameterizedLinear(d_global, d_local, bias=False, std=std)
+        self.v_proj = ParameterizedLinear(d_global, d_local, bias=False, std=std)
+        self.q_norm = LocalRMSNorm(self.head_dim)
+        self.k_norm = LocalRMSNorm(self.head_dim)
+        self.o_proj = ParameterizedLinear(d_local, d_local, bias=False, std=res_std)
+        self.rope = LocalRotaryEmbedding(self.head_dim, max_seq_len=max_seq_len + total_stride + 8)
+
+        mlp_hidden = max(64, ((int(d_local * 8 / 3) + 63) // 64) * 64)
+        self.norm_mlp = LocalRMSNorm(d_local)
+        self.w1 = ParameterizedLinear(d_local, mlp_hidden, bias=False, std=std)
+        self.w2 = ParameterizedLinear(d_local, mlp_hidden, bias=False, std=std)
+        self.w3 = ParameterizedLinear(mlp_hidden, d_local, bias=False, std=res_std)
+        self.drop = nn.Dropout(dropout)
+
+    def project_kv(self, mem: torch.Tensor, k_start_slot: int = 0) -> tuple[torch.Tensor, torch.Tensor]:
+        """Project global memory slots `mem` (B, K, d_global) into RoPE-rotated K and V (B, H, K, hd)."""
+        B, K, _ = mem.shape
+        H, hd, S = self.n_heads, self.head_dim, self.total_stride
+        m_norm = self.norm_kv(mem)
+        k = self.k_norm(self.k_proj(m_norm).view(B, K, H, hd)).transpose(1, 2)
+        v = self.v_proj(m_norm).view(B, K, H, hd).transpose(1, 2)
+        k_pos = torch.arange(k_start_slot, k_start_slot + K, device=mem.device) * S
+        max_pos = int((k_start_slot + K - 1) * S) + 1 if K > 0 else 1
+        cos_all, sin_all = self.rope(max_pos, device=mem.device, dtype=k.dtype)
+        cos_k = cos_all[k_pos].unsqueeze(0).unsqueeze(0)
+        sin_k = sin_all[k_pos].unsqueeze(0).unsqueeze(0)
+        k = (k * cos_k) + (_rotate_half(k) * sin_k)
+        return k, v
+
+    def _cross_attn(
+        self,
+        x: torch.Tensor,
+        mem: torch.Tensor | None = None,
+        cached_kv: tuple[torch.Tensor, torch.Tensor] | None = None,
+        mem_mask: torch.Tensor | None = None,
+        pos_offset: int = 0,
+    ) -> torch.Tensor:
+        B, L, D = x.shape
+        H, hd, S = self.n_heads, self.head_dim, self.total_stride
+
+        q = self.q_norm(self.q_proj(self.norm_q(x)).view(B, L, H, hd)).transpose(1, 2)  # (B, H, L, hd)
+        cos_q, sin_q = self.rope(L, device=x.device, dtype=q.dtype, pos_offset=pos_offset + 1)
+        q = (q * cos_q.unsqueeze(0).unsqueeze(0)) + (_rotate_half(q) * sin_q.unsqueeze(0).unsqueeze(0))
+
+        if cached_kv is not None:
+            k, v = cached_kv
+            M_plus_1 = k.shape[2]
+        else:
+            assert mem is not None
+            k, v = self.project_kv(mem, k_start_slot=0)
+            M_plus_1 = k.shape[2]
+
+        # Fast zero-mask FlashAttention-2 GQA path when pos_offset == 0 and L == (M_plus_1 - 1) * S:
+        if pos_offset == 0 and L == (M_plus_1 - 1) * S:
+            q_pad = F.pad(q, (0, 0, 1, S - 1))  # (B, H, (M+1)*S, hd)
+            q_gqa = q_pad.view(B, H, M_plus_1, S, hd).transpose(2, 3).reshape(B, H * S, M_plus_1, hd)
+            if mem_mask is None:
+                out_gqa = F.scaled_dot_product_attention(q_gqa, k, v, is_causal=True, enable_gqa=True)
+            else:
+                tril = torch.ones((M_plus_1, M_plus_1), dtype=torch.bool, device=x.device).tril()
+                mask = (tril.unsqueeze(0) & mem_mask.to(torch.bool).unsqueeze(1)).unsqueeze(1)  # (B, 1, M+1, M+1)
+                out_gqa = F.scaled_dot_product_attention(q_gqa, k, v, attn_mask=mask, enable_gqa=True)
+            out = out_gqa.view(B, H, S, M_plus_1, hd).transpose(2, 3).reshape(B, H, (M_plus_1) * S, hd)
+            out = out[:, :, 1 : L + 1, :]
+        else:
+            # Bounded suffix window (KV-cached generation): tiny (L, M_plus_1) exact causal mask!
+            allowed_m = (torch.arange(pos_offset, pos_offset + L, device=x.device) + 1) // S  # (L,)
+            m_idx = torch.arange(M_plus_1, device=x.device)  # (M+1,)
+            mask = m_idx.unsqueeze(0) <= allowed_m.unsqueeze(1)  # (L, M+1)
+            if mem_mask is not None:
+                mask = mask.unsqueeze(0) & mem_mask.to(torch.bool).unsqueeze(1)  # (B, L, M+1)
+                mask = mask.unsqueeze(1)
+            else:
+                mask = mask.unsqueeze(0).unsqueeze(0)
+            out = F.scaled_dot_product_attention(q, k, v, attn_mask=mask)
+
+        return self.o_proj(out.transpose(1, 2).contiguous().view(B, L, D))
+
+    def forward(
+        self,
+        x: torch.Tensor,
+        mem: torch.Tensor | None = None,
+        cached_kv: tuple[torch.Tensor, torch.Tensor] | None = None,
+        mem_mask: torch.Tensor | None = None,
+        pos_offset: int = 0,
+    ) -> torch.Tensor:
+        if isinstance(self.local_block, LocalCausalAttentionBlock):
+            x = self.local_block(x, pos_offset=pos_offset)
+        else:
+            x = self.local_block(x)
+        x = x + self.drop(
+            self._cross_attn(x, mem=mem, cached_kv=cached_kv, mem_mask=mem_mask, pos_offset=pos_offset)
+        )
+        h = self.norm_mlp(x)
+        x = x + self.drop(self.w3(F.silu(self.w1(h)) * self.w2(h)))
+        return x
+
+
+class CausalGlobalCrossAttentionStack(nn.Module):
+    """Stack of alternating Conv/LocalAttn + Global Cross-Attention decoder blocks at s=1."""
+
+    def __init__(
+        self,
+        d_local: int,
+        d_global: int,
+        n_layers: int,
+        total_stride: int,
+        block_type: str = "hybrid",
+        kernel_size: int = 5,
+        n_heads: int = 8,
+        window_size: int = 64,
+        dropout: float = 0.0,
+        max_seq_len: int = 16384,
+        std: float = 0.02,
+        res_std: float = 0.02,
+    ) -> None:
+        super().__init__()
+        blocks: list[nn.Module] = []
+        for idx in range(n_layers):
+            use_attn = (block_type == "attn") or (block_type == "hybrid" and (idx % 2 == 1))
+            blocks.append(
+                CausalGlobalCrossAttentionBlock(
+                    d_local=d_local,
+                    d_global=d_global,
+                    total_stride=total_stride,
+                    local_block_type="attn" if use_attn else "conv",
+                    kernel_size=kernel_size,
+                    n_heads=n_heads,
+                    window_size=window_size,
+                    dropout=dropout,
+                    max_seq_len=max_seq_len,
+                    std=std,
+                    res_std=res_std,
+                )
+            )
+        self.blocks = nn.ModuleList(blocks)
+
+    def forward(
+        self,
+        x: torch.Tensor,
+        mem: torch.Tensor | None = None,
+        cached_kvs: list[tuple[torch.Tensor, torch.Tensor]] | None = None,
+        mem_mask: torch.Tensor | None = None,
+        pos_offset: int = 0,
+    ) -> torch.Tensor:
+        for i, blk in enumerate(self.blocks):
+            ckv = cached_kvs[i] if cached_kvs is not None else None
+            x = blk(x, mem=mem, cached_kv=ckv, mem_mask=mem_mask, pos_offset=pos_offset)
+        return x
