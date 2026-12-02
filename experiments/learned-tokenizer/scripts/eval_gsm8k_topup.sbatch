@@ -18,14 +18,15 @@
 # avg11_summary.txt + git-trackable results/ mirror, and logs eval/gsm8k* to W&B.
 #
 # Usage:
-#   sbatch eval_gsm8k_topup.sbatch <save_path> [step=latest] [batch_size=8]
+#   sbatch eval_gsm8k_topup.sbatch <save_path> [step=latest] [batch_size=8] [max_gen_toks=256]
 
 set -uo pipefail
 unset TMPDIR TEMP TMP
 
-SAVE_PATH=${1:?Usage: $0 <save_path> [step=latest] [batch_size=8]}
+SAVE_PATH=${1:?Usage: $0 <save_path> [step=latest] [batch_size=8] [max_gen_toks=256]}
 STEP_ARG=${2:-latest}
 BATCH_SIZE=${3:-8}
+MAX_GEN_TOKS=${4:-256}
 
 REPO="${REPO_ROOT:-${SLURM_SUBMIT_DIR:-/proj/dmfexp/nima/Code/dolomite-engine}}"
 if [[ ! -d "${REPO}/lm_engine" ]]; then
@@ -94,10 +95,16 @@ eval_env
 eval_assert_pin
 
 MAX_LEN=$(python -c "import json, math; c=json.load(open('${UNSHARDED}/config.json')); print(int(c.get('max_position_embeddings', 4096)) * int(math.prod(c.get('strides', [1]))))")
+TOPUP_DIR="${UNSHARDED}/gsm8k_topup_mg${MAX_GEN_TOKS}_tmp"
 rm -rf "${TOPUP_DIR}"
 mkdir -p "${TOPUP_DIR}"
 
-echo "=== [${ARM_NAME}] Running KV-cached gsm8k,gsm8k_cot (max_length=${MAX_LEN}, batch_size=${BATCH_SIZE})"
+GEN_KWARGS_ARGS=()
+if [[ "${MAX_GEN_TOKS}" != "256" ]]; then
+    GEN_KWARGS_ARGS=(--gen_kwargs "max_gen_toks=${MAX_GEN_TOKS}")
+fi
+
+echo "=== [${ARM_NAME}] Running KV-cached gsm8k,gsm8k_cot (max_length=${MAX_LEN}, batch_size=${BATCH_SIZE}, max_gen_toks=${MAX_GEN_TOKS})"
 python "${LT_SD}/eval_harness_lt.py" \
     --model hf \
     --model_args "pretrained=${UNSHARDED},dtype=bfloat16,trust_remote_code=True,max_length=${MAX_LEN}" \
@@ -105,14 +112,59 @@ python "${LT_SD}/eval_harness_lt.py" \
     --device cuda:0 \
     --batch_size "${BATCH_SIZE}" \
     --trust_remote_code \
+    "${GEN_KWARGS_ARGS[@]}" \
     --output_path "${TOPUP_DIR}/topup_gsm8k.json" || { echo "FATAL: gsm8k top-up failed"; exit 1; }
+
+mkdir -p "${RESULTS_MIRROR}"
+if [[ "${MAX_GEN_TOKS}" != "256" ]]; then
+    # Keep canonical 256-tok harness_results*.json intact; save separate byte-matched max_gen_toks JSON & log extra W&B keys
+    OUT_JSON=$(find "${TOPUP_DIR}" -name "*.json" | head -n 1)
+    cp -f "${OUT_JSON}" "${UNSHARDED}/gsm8k_maxgen${MAX_GEN_TOKS}.json"
+    cp -f "${OUT_JSON}" "${RESULTS_MIRROR}/gsm8k_maxgen${MAX_GEN_TOKS}.json"
+    rm -rf "${TOPUP_DIR}"
+    python - "${UNSHARDED}/gsm8k_maxgen${MAX_GEN_TOKS}.json" "${SAVE_PATH}" "${ARM_NAME}" "${MAX_GEN_TOKS}" <<'PY'
+import json, os, sys
+from pathlib import Path
+res_path, save_path, arm_name, mg = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4]
+d = json.load(open(res_path)).get("results", {})
+g_strict = d.get("gsm8k", {}).get("exact_match,strict-match")
+g_flex = d.get("gsm8k", {}).get("exact_match,flexible-extract")
+g_cot = d.get("gsm8k_cot", {}).get("exact_match,flexible-extract")
+print(f"=== [{arm_name}] Byte-Matched GSM8K (max_gen_toks={mg}) ===")
+print(f"  gsm8k strict  : {g_strict*100:.2f}%" if g_strict is not None else "  gsm8k strict  : -")
+print(f"  gsm8k flex    : {g_flex*100:.2f}%" if g_flex is not None else "  gsm8k flex    : -")
+print(f"  gsm8k_cot     : {g_cot*100:.2f}%" if g_cot is not None else "  gsm8k_cot     : -")
+try:
+    import wandb
+    run_id_file = Path(save_path) / "wandb_run_id.txt"
+    run_id = run_id_file.read_text().strip() if run_id_file.exists() else None
+    if not run_id:
+        api = wandb.Api()
+        runs = [r for r in api.runs(f"{api.default_entity}/learned-tokenizer-400m-32B", filters={"display_name": arm_name}) if r.state != "crashed"]
+        if runs:
+            run_id = runs[0].id
+    if run_id:
+        run = wandb.init(project="learned-tokenizer-400m-32B", id=run_id, resume="must")
+        if g_strict is not None:
+            run.summary[f"eval/gsm8k_strict_mg{mg}"] = g_strict * 100.0
+        if g_flex is not None:
+            run.summary[f"eval/gsm8k_flex_mg{mg}"] = g_flex * 100.0
+        if g_cot is not None:
+            run.summary[f"eval/gsm8k_cot_mg{mg}"] = g_cot * 100.0
+        run.finish()
+        print(f"Logged eval/gsm8k_*_mg{mg} to W&B run {run_id}")
+except Exception as e:
+    print(f"WARN: W&B logging skipped: {e}")
+PY
+    echo "=== [${ARM_NAME}] GSM8K (max_gen_toks=${MAX_GEN_TOKS}) COMPLETE ==="
+    exit 0
+fi
 
 # Merge into canonical harness_results*.json (note: TOPUP_DIR is cleaned up so compute_avg11 glob stays clean)
 python "${LT_SD}/merge_harness_results.py" "${UNSHARDED}" "${TOPUP_DIR}" || { echo "FATAL: merge failed"; exit 1; }
 rm -rf "${TOPUP_DIR}"
 
 echo "=== [${ARM_NAME}] Updated Canonical Avg11 + GSM8K Summary ==="
-mkdir -p "${RESULTS_MIRROR}"
 python "${SD}/compute_avg11.py" "${UNSHARDED}" | tee "${RESULTS_MIRROR}/avg11_summary.txt" || true
 
 for hf_json in "${UNSHARDED}"/harness_results*.json; do
