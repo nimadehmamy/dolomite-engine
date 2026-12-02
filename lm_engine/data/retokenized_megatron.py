@@ -255,9 +255,13 @@ class RetokenizedMegatronDataset(Dataset):
     def __getitem__(self, idx: int) -> dict[str, torch.Tensor]:
         self._ensure_init()
         if self.sequential:
-            shard_idx = idx % len(self._datasets)
+            # Golden-ratio quasi-random draw respects shard weights [0.35, 0.35, 0.15, 0.15]
+            # deterministically even on small eval_steps slices (instead of unweighted idx % K).
+            u_seq = (idx * 0.6180339887498949) % 1.0
+            shard_idx = int(np.searchsorted(self._shard_cdf, u_seq, side="right"))
+            shard_idx = min(shard_idx, len(self._datasets) - 1)
             doc_lo, n_docs = self._doc_ranges[shard_idx]
-            doc_offset = (idx // len(self._datasets)) % n_docs
+            doc_offset = idx % n_docs
             start_seed = idx
         else:
             z = (int(idx) + self.seed * 0x9E3779B97F4A7C15) & 0xFFFFFFFFFFFFFFFF

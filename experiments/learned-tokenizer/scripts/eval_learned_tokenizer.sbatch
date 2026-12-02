@@ -76,14 +76,31 @@ echo "Unsharded : ${UNSHARDED}"
 nvidia-smi --query-gpu=index,name,memory.total --format=csv,noheader
 echo "============================================================"
 
-# ---- 1. Unshard (idempotent) -------------------------------------------------
+# ---- 1. Unshard (idempotent; supports pruned milestones/*_step<STEP>_* too!) -
 if [[ ! -f "${UNSHARDED}/model.safetensors" ]] && [[ ! -f "${UNSHARDED}/pytorch_model.bin" ]]; then
     echo "=== [${ARM_NAME}] Step 1/4: unsharding global_step${STEP} -> ${UNSHARDED}"
+    CREATED_MILESTONE_LINK=0
+    if [[ ! -d "${SAVE_PATH}/global_step${STEP}" ]]; then
+        M_MATCH=$(ls -d "${SAVE_PATH}"/milestones/*_step"${STEP}"_* 2>/dev/null | head -n 1 || true)
+        if [[ -n "$M_MATCH" ]]; then
+            echo "=== [${ARM_NAME}] Temporarily linking milestone ${M_MATCH} -> global_step${STEP}"
+            ln -s "$M_MATCH" "${SAVE_PATH}/global_step${STEP}"
+            CREATED_MILESTONE_LINK=1
+        fi
+    fi
     UCFG="/tmp/unshard_${ARM_NAME}_${STEP}_${SLURM_JOB_ID:-$$}.yml"
     printf "load_args:\n  load_path: %s\n  iteration: %s\nunsharded_path: %s\nmixed_precision_args:\n  dtype: bf16\n" \
         "${SAVE_PATH}" "${STEP}" "${UNSHARDED}" > "${UCFG}"
-    python -m lm_engine.unshard --config "${UCFG}" || { echo "FATAL: unshard failed"; rm -f "${UCFG}"; exit 1; }
+    python -m lm_engine.unshard --config "${UCFG}"
+    URC=$?
     rm -f "${UCFG}"
+    if [[ "$CREATED_MILESTONE_LINK" -eq 1 ]]; then
+        rm -f "${SAVE_PATH}/global_step${STEP}"
+    fi
+    if [[ "$URC" -ne 0 ]]; then
+        echo "FATAL: unshard failed"
+        exit 1
+    fi
     echo "=== [${ARM_NAME}] unshard done"
 else
     echo "=== [${ARM_NAME}] Step 1/4: already unsharded at ${UNSHARDED}"
@@ -155,8 +172,17 @@ for hf_json in "${UNSHARDED}"/harness_results*.json; do
 done
 echo "=== [${ARM_NAME}] Mirrored JSON results to ${RESULTS_MIRROR} ==="
 
-# Log eval metrics (Avg11, per-task, WT-PPL, shared BPB) to the SAME W&B training run (non-fatal)
-python "${LT_SD}/log_eval_to_wandb.py" "${UNSHARDED}" \
-    --save-path "${SAVE_PATH}" --step "${STEP}" --arm "${ARM_NAME}" || \
-    echo "WARN: log_eval_to_wandb.py skipped/failed (eval JSONs still saved locally)"
+# Log eval metrics (Avg11, per-task, WT-PPL, shared BPB) to the SAME W&B training run (non-fatal).
+# Skip overwriting the final run's W&B summary when evaluating an intermediate iso-FLOPs milestone!
+LATEST_STEP=""
+if [[ -f "${SAVE_PATH}/latest_checkpointed_iteration.json" ]]; then
+    LATEST_STEP=$(python -c "import json; print(json.load(open('${SAVE_PATH}/latest_checkpointed_iteration.json'))['latest_checkpointed_iteration'])" 2>/dev/null || true)
+fi
+if [[ "${SKIP_WANDB:-0}" == "1" ]] || { [[ -n "$LATEST_STEP" ]] && [[ "$STEP" != "$LATEST_STEP" ]]; }; then
+    echo "=== [${ARM_NAME}] Intermediate milestone step=${STEP} (latest=${LATEST_STEP}) — skipping W&B summary overwrite (results saved in ${RESULTS_MIRROR}) ==="
+else
+    python "${LT_SD}/log_eval_to_wandb.py" "${UNSHARDED}" \
+        --save-path "${SAVE_PATH}" --step "${STEP}" --arm "${ARM_NAME}" || \
+        echo "WARN: log_eval_to_wandb.py skipped/failed (eval JSONs still saved locally)"
+fi
 echo "=== [${ARM_NAME}] COMPLETE ==="
