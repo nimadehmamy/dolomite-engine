@@ -783,12 +783,13 @@ class CausalGlobalCrossAttentionStack(nn.Module):
     def forward(
         self,
         x: torch.Tensor,
-        mem: torch.Tensor | None = None,
+        mem: torch.Tensor | list[torch.Tensor] | None = None,
         cached_kvs: list[tuple[torch.Tensor, torch.Tensor]] | None = None,
         mem_mask: torch.Tensor | None = None,
         pos_offset: int = 0,
     ) -> torch.Tensor:
         for i, blk in enumerate(self.blocks):
             ckv = cached_kvs[i] if cached_kvs is not None else None
-            x = blk(x, mem=mem, cached_kv=ckv, mem_mask=mem_mask, pos_offset=pos_offset)
+            mem_i = mem[i] if isinstance(mem, list) else mem
+            x = blk(x, mem=mem_i, cached_kv=ckv, mem_mask=mem_mask, pos_offset=pos_offset)
         return x

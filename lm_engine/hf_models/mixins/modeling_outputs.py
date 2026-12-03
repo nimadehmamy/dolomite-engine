@@ -16,6 +16,7 @@ class BaseModelOutputWithPast(ModelOutput):
     energy_action_loss: torch.Tensor | None = None
     register_attn_balance_loss: torch.Tensor | None = None
     fsq_contrastive_loss: torch.Tensor | None = None
+    mtp_loss: torch.Tensor | None = None
 
 
 @dataclass
@@ -29,6 +30,7 @@ class CausalLMOutputWithPast(ModelOutput):
     energy_action_loss: torch.Tensor | None = None
     register_attn_balance_loss: torch.Tensor | None = None
     fsq_contrastive_loss: torch.Tensor | None = None
+    mtp_loss: torch.Tensor | None = None
 
 
 @dataclass

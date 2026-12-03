@@ -100,6 +100,7 @@ class CausalLMModelMixin(PreTrainedModelMixin):
         energy_action_loss = transformer_outputs.energy_action_loss
         register_attn_balance_loss = getattr(transformer_outputs, 'register_attn_balance_loss', None)
         fsq_contrastive_loss = getattr(transformer_outputs, 'fsq_contrastive_loss', None)
+        mtp_loss = getattr(transformer_outputs, 'mtp_loss', None)
         del transformer_outputs
 
         lm_logits = None
@@ -158,6 +159,9 @@ class CausalLMModelMixin(PreTrainedModelMixin):
         if loss is not None and fsq_contrastive_loss is not None:
             loss = loss + fsq_contrastive_loss
 
+        if loss is not None and mtp_loss is not None:
+            loss = loss + mtp_loss
+
         return CausalLMOutputWithPast(
             loss=loss,
             aux_loss=aux_loss,
@@ -168,6 +172,7 @@ class CausalLMModelMixin(PreTrainedModelMixin):
             energy_action_loss=energy_action_loss,
             register_attn_balance_loss=register_attn_balance_loss,
             fsq_contrastive_loss=fsq_contrastive_loss,
+            mtp_loss=mtp_loss,
         )
 
     def get_lm_logits(self, hidden_states: torch.Tensor) -> torch.Tensor:

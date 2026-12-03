@@ -37,6 +37,9 @@ class LearnedTokenizerConfig(CommonConfig):
         direct_input_concat: bool = True,
         use_unet_skips: bool = True,
         use_global_cross_attn: bool = False,
+        use_upsample_decoder: bool = True,
+        multi_depth_cross_attn: bool = False,
+        mtp_loss_weight: float = 0.0,
         local_dropout: float = 0.0,
         fsq_levels: list[int] | tuple[int, ...] | None = None,
         fsq_alpha: float = 0.05,
@@ -75,6 +78,9 @@ class LearnedTokenizerConfig(CommonConfig):
         self.direct_input_concat = bool(direct_input_concat)
         self.use_unet_skips = bool(use_unet_skips)
         self.use_global_cross_attn = bool(use_global_cross_attn)
+        self.use_upsample_decoder = bool(use_upsample_decoder)
+        self.multi_depth_cross_attn = bool(multi_depth_cross_attn)
+        self.mtp_loss_weight = float(mtp_loss_weight)
         self.local_dropout = float(local_dropout)
         self.fsq_levels = [int(v) for v in fsq_levels] if fsq_levels is not None else None
         self.fsq_alpha = float(fsq_alpha)

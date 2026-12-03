@@ -1,4 +1,4 @@
-# Wave 4 Flash-GQA Cross-Attention Pure-Byte s=(2,2,2)=8: V=256 (ZERO tokenizer), stage_dims=[512,512,512,1024], 20L d=1024 backbone + 4L s=1 W=64/conv Cross-Attn (~402M).
+# Wave 4 Flash-GQA Cross-Attention Pure-Byte s=(2,2,2)=8: V=256 (ZERO tokenizer), stage_dims=[512,512,512,1024], 20L d=1024 backbone + 4L s=1 W=64/conv Cross-Attn (~396M).
 # 32,768 raw bytes -> 4,096 backbone latents (8.00 B/latent = 1.81x SMALLER KV cache than cl100k BPE at BPE speed!) + direct Flash-GQA global cross-attention.
 # 8x GPU: mbs=2 x ga=4 x 32768 bytes = 2.10 MB/step x 72479 steps = 152.0 GB UTF-8 (32B cl100k-eq, WSD 28B pre-decay milestone).
 datasets:

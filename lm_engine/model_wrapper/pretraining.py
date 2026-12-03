@@ -395,6 +395,9 @@ class ModelWrapperForPretraining(ModelWrapper):
         fsq_contrastive_loss = getattr(model_outputs, "fsq_contrastive_loss", None)
         if fsq_contrastive_loss is not None:
             energy_aux = fsq_contrastive_loss if energy_aux is None else energy_aux + fsq_contrastive_loss
+        mtp_loss = getattr(model_outputs, "mtp_loss", None)
+        if mtp_loss is not None:
+            energy_aux = mtp_loss if energy_aux is None else energy_aux + mtp_loss
 
         aux_loss = getattr(model_outputs, "aux_loss", 0)
 
@@ -421,6 +424,8 @@ class ModelWrapperForPretraining(ModelWrapper):
             output["register_attn_balance_loss"] = register_attn_balance_loss
         if fsq_contrastive_loss is not None:
             output["fsq_contrastive_loss"] = fsq_contrastive_loss
+        if mtp_loss is not None:
+            output["mtp_loss"] = mtp_loss
 
         bpt = getattr(cfg, "bytes_per_token", None)
         if bpt is not None and bpt > 0:

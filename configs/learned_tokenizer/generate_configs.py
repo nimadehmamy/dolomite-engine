@@ -1071,7 +1071,7 @@ def main() -> None:
         *build_h100_config(
             name="lt_400M_byte_s8_crossattn_32B",
             comment=(
-                "Wave 4 Flash-GQA Cross-Attention Pure-Byte s=(2,2,2)=8: V=256 (ZERO tokenizer), stage_dims=[512,512,512,1024], 20L d=1024 backbone + 4L s=1 W=64/conv Cross-Attn (~402M).\n"
+                "Wave 4 Flash-GQA Cross-Attention Pure-Byte s=(2,2,2)=8: V=256 (ZERO tokenizer), stage_dims=[512,512,512,1024], 20L d=1024 backbone + 4L s=1 W=64/conv Cross-Attn (~396M).\n"
                 "32,768 raw bytes -> 4,096 backbone latents (8.00 B/latent = 1.81x SMALLER KV cache than cl100k BPE at BPE speed!) + direct Flash-GQA global cross-attention.\n"
                 f"8x GPU: mbs=2 x ga=4 x 32768 bytes = 2.10 MB/step x {steps_byte_s8} steps = 152.0 GB UTF-8 (32B cl100k-eq, WSD 28B pre-decay milestone)."
             ),
@@ -1084,6 +1084,101 @@ def main() -> None:
             warmup_steps=2000,
             decay_steps=max(2000, steps_byte_s8 // 10),
             token_milestones_b=byte_s8_ms_wsd,
+        ),
+    )
+
+    # =========================================================================
+    # WAVE 5 (CrossAttn-v2): Upsampler-Free + Multi-Depth Backbone Cross-Attention + Training-Only MTP!
+    # Validated on 115M RTX 4090 FineWeb-Edu ablation: -0.2873 BPB over v1 U-Net Cross-Attn
+    # (-0.1734 from dropping U-Net upsampler + -0.1070 from multi-depth taps at 0 extra FLOPs/KV + -0.0069 MTP)!
+    # =========================================================================
+    m_c4k_s4_xattn_v2 = dict(
+        m_c4k_s4_xattn,
+        num_layers=21,
+        use_upsample_decoder=False,
+        multi_depth_cross_attn=True,
+        mtp_loss_weight=0.1,
+        sequence_mixer_blocks=sm21,
+        mlp_blocks=mlp21,
+    )
+    write_yaml(
+        OUT_DIR / "lt_400M_compact4k_s4_crossattn_v2_32B.yml",
+        *build_h100_config(
+            name="lt_400M_compact4k_s4_crossattn_v2_32B",
+            comment=(
+                "Wave 5 CrossAttn-v2 (s=4): Compact-4k s=(2,2), stage_dims=[512,512,1024], 21L d=1024 backbone + 4L Upsampler-Free Multi-Depth Flash-GQA Cross-Attn (taps [4,10,15,20]) + MTP(0.1) (400.58M total, 398.48M infer).\n"
+                "Drops entire U-Net upsampler (-0.173 BPB on 4090, faster!) + multi-depth backbone taps (-0.107 BPB, 0 extra FLOPs/KV!) + training-only S=4 MTP (0% inference cost).\n"
+                f"8x GPU: mbs=3 x ga=2 x 16384 pcs = 786,432 pcs/step x {steps_c4k_s4} steps = 152.0 GB UTF-8 (32B cl100k-eq, WSD 28B pre-decay milestone)."
+            ),
+            model_cfg=m_c4k_s4_xattn_v2,
+            tokenizer_name="tokenizers/compact4k",
+            dataset_entry=retok_ds("compact4k", seq_len=16384, c4k_json="tokenizers/compact4k/compact4k_vocab.json"),
+            micro_batch_size=3,
+            grad_accum=2,
+            num_steps=steps_c4k_s4,
+            warmup_steps=2000,
+            decay_steps=max(2000, steps_c4k_s4 // 10),
+            token_milestones_b=c4k_ms_wsd,
+        ),
+    )
+
+    m_c4k_s2_xattn_v2 = dict(
+        m_c4k_s2_xattn,
+        num_layers=21,
+        use_upsample_decoder=False,
+        multi_depth_cross_attn=True,
+        mtp_loss_weight=0.1,
+        sequence_mixer_blocks=sm21,
+        mlp_blocks=mlp21,
+    )
+    write_yaml(
+        OUT_DIR / "lt_400M_compact4k_s2_crossattn_v2_32B.yml",
+        *build_h100_config(
+            name="lt_400M_compact4k_s2_crossattn_v2_32B",
+            comment=(
+                "Wave 5 CrossAttn-v2 (s=2): Compact-4k s=2, stage_dims=[512,1024], 21L d=1024 backbone + 4L Upsampler-Free Multi-Depth Flash-GQA Cross-Attn (taps [4,10,15,20]) + MTP(0.1) (395.33M total, 394.28M infer).\n"
+                "Targets beating bpe_cl100k across ALL metrics (including Shared BPB & WikiText PPL) at ~1.2x BPE speed and 1.36x smaller KV cache!\n"
+                f"8x GPU: mbs=6 x ga=2 x 8192 pcs = 786,432 pcs/step x {steps_c4k_s2} steps = 152.0 GB UTF-8 (32B cl100k-eq, WSD 28B pre-decay milestone)."
+            ),
+            model_cfg=m_c4k_s2_xattn_v2,
+            tokenizer_name="tokenizers/compact4k",
+            dataset_entry=retok_ds("compact4k", seq_len=8192, c4k_json="tokenizers/compact4k/compact4k_vocab.json"),
+            micro_batch_size=6,
+            grad_accum=2,
+            num_steps=steps_c4k_s2,
+            warmup_steps=2000,
+            decay_steps=max(2000, steps_c4k_s2 // 10),
+            token_milestones_b=c4k_ms_wsd,
+        ),
+    )
+
+    m_cl100k_s2_xattn_v2 = dict(
+        m_cl100k_s2_xattn,
+        num_layers=18,
+        use_upsample_decoder=False,
+        multi_depth_cross_attn=True,
+        mtp_loss_weight=0.1,
+        sequence_mixer_blocks=sm18,
+        mlp_blocks=mlp18,
+    )
+    write_yaml(
+        OUT_DIR / "lt_400M_bpe_cl100k_s2_crossattn_v2_32B.yml",
+        *build_h100_config(
+            name="lt_400M_bpe_cl100k_s2_crossattn_v2_32B",
+            comment=(
+                "Wave 5 CrossAttn-v2 (cl100k BPE s=2): 18L d=1024 backbone + 4L Upsampler-Free Multi-Depth Flash-GQA Cross-Attn (taps [4,8,13,17]) + MTP(0.1) (394.28M total, 393.23M infer).\n"
+                "Drop-in 2.00x KV compression directly on standard cl100k BPE at ~1.5x BPE training speed, targeting beating s=1 bpe_cl100k on EVERY metric including WikiText PPL!\n"
+                f"8x GPU: mbs=2 x ga=4 x 8192 tok = 524,288 tok/step x {steps_cl100k} steps = 152.0 GB UTF-8 (32B cl100k, WSD 28B pre-decay milestone)."
+            ),
+            model_cfg=m_cl100k_s2_xattn_v2,
+            tokenizer_name=granite_tok,
+            dataset_entry=native_megatron_ds("lt_400M_bpe_cl100k_s2_crossattn_v2_32B", seq_len=8192),
+            micro_batch_size=2,
+            grad_accum=4,
+            num_steps=steps_cl100k,
+            warmup_steps=2000,
+            decay_steps=max(2000, steps_cl100k // 10),
+            token_milestones_b=cl100k_ms_wsd,
         ),
     )
 
@@ -1290,6 +1385,22 @@ def main() -> None:
         OUT_DIR / "smoke_4090_compact4k_s4_crossattn.yml",
         "12-step local RTX 4090 smoke test of Flash-GQA Global Cross-Attention Pyramid s=(2,2) with torch.compile + FSDP-2.",
         smoke_xattn,
+    )
+
+    # Also a 12-step local smoke test for CrossAttn-v2 (Upsampler-Free + Multi-Depth Taps + MTP)!
+    smoke_xattn_v2 = yaml.safe_load(yaml.safe_dump(smoke_xattn))
+    smoke_xattn_v2["model_args"]["pretrained_config"].update(
+        {
+            "use_upsample_decoder": False,
+            "multi_depth_cross_attn": True,
+            "mtp_loss_weight": 0.1,
+        }
+    )
+    smoke_xattn_v2["save_args"]["save_path"] = "/tmp/dolomite_smoke_c4k_s4_crossattn_v2"
+    write_yaml(
+        OUT_DIR / "smoke_4090_compact4k_s4_crossattn_v2.yml",
+        "12-step local RTX 4090 smoke test of CrossAttn-v2 (Upsampler-Free + Multi-Depth Taps + MTP) with torch.compile + FSDP-2.",
+        smoke_xattn_v2,
     )
 
 

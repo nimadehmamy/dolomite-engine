@@ -117,6 +117,13 @@ def verify_exact_causality(name: str, cfg_dict: dict, seq_len: int = 24) -> None
         loss = loss + out.fsq_contrastive_loss
     else:
         assert out.fsq_contrastive_loss is None
+    if cfg.mtp_loss_weight > 0.0:
+        assert out.mtp_loss is not None and torch.isfinite(out.mtp_loss), (
+            f"[{name}] Missing or non-finite mtp_loss in train()!"
+        )
+        loss = loss + out.mtp_loss
+    else:
+        assert out.mtp_loss is None
     loss.backward()
     grad_ok = all(p.grad is not None and torch.isfinite(p.grad).all() for p in model_f32.parameters() if p.requires_grad)
     assert grad_ok, f"[{name}] Missing or non-finite gradients!"
@@ -124,6 +131,7 @@ def verify_exact_causality(name: str, cfg_dict: dict, seq_len: int = 24) -> None
     with torch.no_grad():
         eval_out = model_f32(input_ids=tokens[:, :-1], return_dict=True)
         assert eval_out.fsq_contrastive_loss is None, f"[{name}] fsq_contrastive_loss must be None in eval()!"
+        assert eval_out.mtp_loss is None, f"[{name}] mtp_loss must be None in eval()!"
 
     # 4) Generation test on odd prefix length (non-multiple of stride and window)
     model_f32.eval()
@@ -271,6 +279,28 @@ def main() -> None:
             },
         ),
         (
+            "compact4k_s4_crossattn_v2_no_unet_md_mtp",
+            {
+                **_make_config(4096, 32, 64, 4, strides=[2, 2], block_type="hybrid", local_window_size=4, dec_post_layers=4),
+                "stage_dims": [32, 32, 64],
+                "use_global_cross_attn": True,
+                "use_upsample_decoder": False,
+                "multi_depth_cross_attn": True,
+                "mtp_loss_weight": 0.1,
+            },
+        ),
+        (
+            "compact4k_s2_crossattn_v2_no_unet_md_mtp",
+            {
+                **_make_config(4096, 32, 64, 4, strides=[2], block_type="hybrid", local_window_size=4, dec_post_layers=4),
+                "stage_dims": [32, 64],
+                "use_global_cross_attn": True,
+                "use_upsample_decoder": False,
+                "multi_depth_cross_attn": True,
+                "mtp_loss_weight": 0.1,
+            },
+        ),
+        (
             "compact4k_no_unet_s4",
             {
                 **_make_config(256, 32, 64, 2, strides=[2, 2], block_type="conv", dec_post_layers=2),
@@ -294,6 +324,9 @@ def main() -> None:
         "lt_400M_bpe_cl100k_s2_crossattn_32B.yml",
         "lt_400M_byte_s4_crossattn_32B.yml",
         "lt_400M_byte_s8_crossattn_32B.yml",
+        "lt_400M_compact4k_s4_crossattn_v2_32B.yml",
+        "lt_400M_compact4k_s2_crossattn_v2_32B.yml",
+        "lt_400M_bpe_cl100k_s2_crossattn_v2_32B.yml",
     ]:
         yml_path = cfg_dir / yml_name
         if not yml_path.exists():

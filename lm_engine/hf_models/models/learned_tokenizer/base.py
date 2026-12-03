@@ -102,6 +102,7 @@ class LearnedTokenizerModel(LearnedTokenizerPreTrainedModel, BaseModelMixin):
             self.mid_skip_bos = None
             self.mid_skip_gates = None
             self.fuse_gate = None
+            self.use_upsample_decoder = False
         else:
             n_stages = len(config.strides)
             if config.stage_dims is not None:
@@ -176,42 +177,54 @@ class LearnedTokenizerModel(LearnedTokenizerPreTrainedModel, BaseModelMixin):
             mark_parameter_as_no_weight_decay(self.bos_latent)
             mark_parameter_as_no_weight_decay(self.patch_pos_emb)
 
-            self.up_stages = nn.ModuleList()
-            self.mid_skip_bos = nn.ParameterList()
-            self.mid_skip_gates = nn.ModuleList()
-            cur_len = max(1, max_fine_len // self.total_stride) + 1
-            for i in reversed(range(n_stages)):
-                s = config.strides[i]
-                k = config.stage_kernels[i]
-                cur_len = cur_len * s
-                post_l = config.stage_post_layers if i > 0 else 0
-                self.up_stages.append(
-                    UpsampleStage(
-                        in_dim=stage_dims[i + 1],
-                        out_dim=stage_dims[i],
-                        stride=s,
-                        kernel_size=k,
-                        use_conv=config.use_conv_stride,
-                        post_layers=post_l,
-                        block_type=config.block_type,
-                        res_kernel_size=config.res_kernel_size,
-                        n_heads=config.local_n_heads,
-                        window_size=config.local_window_size,
-                        dropout=config.local_dropout,
-                        max_seq_len=cur_len,
-                        std=self.initializer_range,
-                        res_std=local_res_std,
+            self.use_upsample_decoder = bool(config.use_upsample_decoder)
+            assert self.use_upsample_decoder or config.use_global_cross_attn, (
+                "use_upsample_decoder=False requires use_global_cross_attn=True when total_stride > 1"
+            )
+            if self.use_upsample_decoder:
+                self.up_stages = nn.ModuleList()
+                self.mid_skip_bos = nn.ParameterList()
+                self.mid_skip_gates = nn.ModuleList()
+                cur_len = max(1, max_fine_len // self.total_stride) + 1
+                for i in reversed(range(n_stages)):
+                    s = config.strides[i]
+                    k = config.stage_kernels[i]
+                    cur_len = cur_len * s
+                    post_l = config.stage_post_layers if i > 0 else 0
+                    self.up_stages.append(
+                        UpsampleStage(
+                            in_dim=stage_dims[i + 1],
+                            out_dim=stage_dims[i],
+                            stride=s,
+                            kernel_size=k,
+                            use_conv=config.use_conv_stride,
+                            post_layers=post_l,
+                            block_type=config.block_type,
+                            res_kernel_size=config.res_kernel_size,
+                            n_heads=config.local_n_heads,
+                            window_size=config.local_window_size,
+                            dropout=config.local_dropout,
+                            max_seq_len=cur_len,
+                            std=self.initializer_range,
+                            res_std=local_res_std,
+                        )
                     )
-                )
-                if i > 0 and config.use_unet_skips:
-                    bos_p = nn.Parameter(torch.empty(1, 1, stage_dims[i]))
-                    self.mid_skip_bos.append(bos_p)
-                    mark_parameter_as_no_weight_decay(self.mid_skip_bos[-1])
-                    self.mid_skip_gates.append(
-                        ParameterizedLinear(2 * stage_dims[i], stage_dims[i], bias=True, std=self.initializer_range)
-                    )
+                    if i > 0 and config.use_unet_skips:
+                        bos_p = nn.Parameter(torch.empty(1, 1, stage_dims[i]))
+                        self.mid_skip_bos.append(bos_p)
+                        mark_parameter_as_no_weight_decay(self.mid_skip_bos[-1])
+                        self.mid_skip_gates.append(
+                            ParameterizedLinear(2 * stage_dims[i], stage_dims[i], bias=True, std=self.initializer_range)
+                        )
 
-            self.fuse_gate = ParameterizedLinear(2 * config.d_local, config.d_local, bias=True, std=self.initializer_range)
+                self.fuse_gate = ParameterizedLinear(
+                    2 * config.d_local, config.d_local, bias=True, std=self.initializer_range
+                )
+            else:
+                self.up_stages = None
+                self.mid_skip_bos = None
+                self.mid_skip_gates = None
+                self.fuse_gate = None
             self.to_backbone = None
             self.from_backbone = None
 
@@ -225,6 +238,48 @@ class LearnedTokenizerModel(LearnedTokenizerPreTrainedModel, BaseModelMixin):
         self.ln_backbone = get_normalization_function(
             config.normalization_function, config.hidden_size, eps=config.layer_norm_epsilon
         )
+
+        # Optional multi-depth backbone taps for Flash-GQA Cross-Attention (zero extra FLOPs/KV!)
+        if (
+            config.use_global_cross_attn
+            and config.multi_depth_cross_attn
+            and self.total_stride > 1
+            and config.dec_post_layers > 1
+        ):
+            n_dec = config.dec_post_layers
+            n_bb = config.num_layers
+            taps = [min(n_bb - 1, max(0, round((k + 1) * n_bb / n_dec) - 1)) for k in range(n_dec)]
+            taps[-1] = n_bb - 1
+            self.cross_attn_tap_indices: list[int] | None = taps
+            self.tap_norms: nn.ModuleList | None = nn.ModuleList(
+                [
+                    get_normalization_function(
+                        config.normalization_function, config.hidden_size, eps=config.layer_norm_epsilon
+                    )
+                    for _ in range(n_dec - 1)
+                ]
+            )
+            self.tap_bos: nn.ParameterList | None = nn.ParameterList()
+            for _ in range(n_dec - 1):
+                bp = nn.Parameter(torch.empty(1, 1, config.hidden_size))
+                self.tap_bos.append(bp)
+                mark_parameter_as_no_weight_decay(self.tap_bos[-1])
+        else:
+            self.cross_attn_tap_indices = None
+            self.tap_norms = None
+            self.tap_bos = None
+
+        # Optional training-only S-token Multi-Token Prediction (MTP) auxiliary head on h_bb (0% inference cost!)
+        if config.mtp_loss_weight > 0.0 and self.total_stride > 1:
+            self.mtp_proj: nn.Module | None = ParameterizedLinear(
+                config.hidden_size, self.total_stride * config.d_local, bias=False, std=self.initializer_range
+            )
+            self.mtp_norm: nn.Module | None = get_normalization_function(
+                config.normalization_function, config.d_local, eps=config.layer_norm_epsilon
+            )
+        else:
+            self.mtp_proj = None
+            self.mtp_norm = None
 
         # Local post-decoder stack at raw/piece resolution (optionally with direct global cross-attn!)
         if config.use_global_cross_attn and self.total_stride > 1:
@@ -274,6 +329,9 @@ class LearnedTokenizerModel(LearnedTokenizerPreTrainedModel, BaseModelMixin):
             nn.init.normal_(self.patch_pos_emb, mean=0.0, std=self.initializer_range)
         if self.mid_skip_bos is not None:
             for p in self.mid_skip_bos:
+                nn.init.normal_(p, mean=0.0, std=self.initializer_range)
+        if self.tap_bos is not None:
+            for p in self.tap_bos:
                 nn.init.normal_(p, mean=0.0, std=self.initializer_range)
 
     def reset_parameters(self) -> None:
@@ -325,11 +383,14 @@ class LearnedTokenizerModel(LearnedTokenizerPreTrainedModel, BaseModelMixin):
 
         # Decoder lookback traced backwards from fine output to backbone resolution
         dec_lb = dec_post_lb + S  # covers dec_post + up to (S-1) right-pad + 1 shift
-        for r in range(n_stages):
-            up = self.up_stages[n_stages - 1 - r]
-            dec_lb_pre = dec_lb + self._stack_lookback(up.post)
-            deconv_lb = math.ceil((up.deconv.deconv.kernel_size[0] - 1) / up.stride) if up.deconv is not None else 0
-            dec_lb = math.ceil(dec_lb_pre / up.stride) + deconv_lb + 1
+        if self.up_stages is not None:
+            for r in range(n_stages):
+                up = self.up_stages[n_stages - 1 - r]
+                dec_lb_pre = dec_lb + self._stack_lookback(up.post)
+                deconv_lb = math.ceil((up.deconv.deconv.kernel_size[0] - 1) / up.stride) if up.deconv is not None else 0
+                dec_lb = math.ceil(dec_lb_pre / up.stride) + deconv_lb + 1
+        else:
+            dec_lb = math.ceil(dec_lb / S) + 1
         return enc_lb_bb, dec_lb
 
     def _encode_strided(
@@ -366,7 +427,8 @@ class LearnedTokenizerModel(LearnedTokenizerPreTrainedModel, BaseModelMixin):
         z: torch.Tensor,
         attention_mask: torch.Tensor | None = None,
         past_key_values: GenerationCache | None = None,
-    ) -> torch.Tensor:
+        return_taps: bool = False,
+    ) -> torch.Tensor | tuple[torch.Tensor, list[torch.Tensor]]:
         B, M, _ = z.shape
         device = z.device
         past_length = 0 if past_key_values is None else past_key_values.get_seq_length()
@@ -395,7 +457,9 @@ class LearnedTokenizerModel(LearnedTokenizerPreTrainedModel, BaseModelMixin):
         )
 
         hidden_states = z
-        for block in self.h:
+        tapped: dict[int, torch.Tensor] = {}
+        needed = set(self.cross_attn_tap_indices) if (return_taps and self.cross_attn_tap_indices is not None) else set()
+        for li, block in enumerate(self.h):
             hidden_states = block(
                 hidden_states,
                 past_key_values=past_key_values,
@@ -404,7 +468,55 @@ class LearnedTokenizerModel(LearnedTokenizerPreTrainedModel, BaseModelMixin):
                 cu_seqlens=None,
                 max_seqlen=None,
             )
-        return self.ln_backbone(hidden_states)
+            if li in needed:
+                tapped[li] = hidden_states
+        h_bb = self.ln_backbone(hidden_states)
+        if not return_taps:
+            return h_bb
+        if self.cross_attn_tap_indices is not None and self.tap_norms is not None:
+            n_dec = len(self.cross_attn_tap_indices)
+            tap_outs = [
+                h_bb if k == n_dec - 1 else self.tap_norms[k](tapped[li])
+                for k, li in enumerate(self.cross_attn_tap_indices)
+            ]
+            return h_bb, tap_outs
+        return h_bb, [h_bb]
+
+    def _build_cross_attn_mems(self, h_bb: torch.Tensor, tap_outs: list[torch.Tensor]) -> torch.Tensor | list[torch.Tensor]:
+        B = h_bb.size(0)
+        if self.tap_bos is not None and self.cross_attn_tap_indices is not None:
+            n_dec = len(self.cross_attn_tap_indices)
+            mems: list[torch.Tensor] = []
+            for k in range(n_dec):
+                bos_k = self.bos_latent if k == n_dec - 1 else self.tap_bos[k]
+                mems.append(torch.cat([bos_k.expand(B, 1, -1), tap_outs[k]], dim=1))
+            return mems
+        return torch.cat([self.bos_latent.expand(B, 1, -1), h_bb], dim=1)
+
+    def _compute_mtp_loss(self, h_bb: torch.Tensor, input_ids: torch.Tensor) -> torch.Tensor:
+        """Training-only strictly causal S-token MTP loss on compressed `h_bb` (0% inference cost).
+        `h_bb[:, m]` saw `input_ids[:, :(m+1)*S]` -> predicts `input_ids[:, (m+1)*S : (m+2)*S]`.
+        Uses chunked cross-entropy so even V=100k stays <400 MB VRAM.
+        """
+        B, T = input_ids.shape
+        S = self.total_stride
+        n_pred_chunks = (T // S) - 1
+        if n_pred_chunks <= 0 or self.mtp_proj is None or self.mtp_norm is None:
+            return h_bb.new_zeros(())
+        mtp_h = self.mtp_proj(h_bb[:, :n_pred_chunks, :]).view(B, n_pred_chunks * S, self.config.d_local)
+        mtp_h = self.mtp_norm(mtp_h)
+        mtp_targets = input_ids[:, S : (n_pred_chunks + 1) * S]
+        flat_h = mtp_h.reshape(-1, self.config.d_local)
+        flat_t = mtp_targets.reshape(-1)
+        n_tok = flat_t.numel()
+        chunk_sz = 1024
+        total_ce = flat_h.new_zeros((), dtype=torch.float32)
+        w = self.wte.weight
+        for start in range(0, n_tok, chunk_sz):
+            end = min(start + chunk_sz, n_tok)
+            logits_c = F.linear(flat_h[start:end], w)
+            total_ce = total_ce + F.cross_entropy(logits_c.float(), flat_t[start:end], reduction="sum")
+        return (total_ce / float(n_tok)) * self.config.mtp_loss_weight
 
     def _decode_strided_suffix(
         self,
@@ -440,61 +552,68 @@ class LearnedTokenizerModel(LearnedTokenizerPreTrainedModel, BaseModelMixin):
         if pad_len > 0:
             x_win = F.pad(x_win, (0, 0, 0, pad_len))
 
-        _, skips_enc = self._encode_strided(x_win, pos_offset=enc_start_tok)
-
-        # Build dec_ctx covering [dec_start_bb .. M] of [bos_latent, h_bb[0..M-1]]:
-        # For an incomplete final chunk (pad_len > 0), append 1 dummy zero latent (unreachable at T-1).
         M_dec = M - dec_start_bb
         L_dec = M_dec * S
-        if dec_start_bb == 0:
-            parts = [self.bos_latent.expand(B, 1, -1)]
-            if M_complete > 0:
-                parts.append(h_bb_buf[:, 0 - h_bb_buf_start : M_complete - h_bb_buf_start, :])
-            if pad_len > 0:
-                parts.append(torch.zeros(B, 1, self.embed_dim, device=x_emb_buf.device, dtype=x_emb_buf.dtype))
-            dec_ctx = torch.cat(parts, dim=1)
-        else:
-            parts = [h_bb_buf[:, (dec_start_bb - 1) - h_bb_buf_start : M_complete - h_bb_buf_start, :]]
-            if pad_len > 0:
-                parts.append(torch.zeros(B, 1, self.embed_dim, device=x_emb_buf.device, dtype=x_emb_buf.dtype))
-            dec_ctx = torch.cat(parts, dim=1)
-
-        mid_idx = 0
-        cur_pos_off = dec_start_bb
-        for k, stage in enumerate(self.up_stages):
-            dec_ctx = stage(dec_ctx, pos_offset=cur_pos_off)
-            cur_pos_off *= stage.stride
-            res_idx = n_stages - 1 - k
-            if res_idx > 0:
-                c_r = self.cum_strides[res_idx]
-                target_len = L_dec // c_r + 1
-                dec_ctx = dec_ctx[:, :target_len, :]
-                if self.config.use_unet_skips:
-                    skip_enc = skips_enc[res_idx]
-                    if dec_start_bb == 0:
-                        bos_s = self.mid_skip_bos[mid_idx].expand(B, 1, -1)
-                        skip_ext = torch.cat([bos_s, skip_enc], dim=1)
-                    else:
-                        enc_start_r = enc_start_tok // c_r
-                        dec_start_r = dec_start_tok // c_r
-                        off_r = (dec_start_r - 1) - enc_start_r
-                        skip_ext = skip_enc[:, off_r : off_r + target_len, :]
-                    gate = torch.sigmoid(self.mid_skip_gates[mid_idx](torch.cat([dec_ctx, skip_ext], dim=-1)))
-                    dec_ctx = dec_ctx + gate * skip_ext
-                    mid_idx += 1
-
-        dec_ctx = dec_ctx[:, 1 : L_dec + 1, :]
         patch_pos = self.patch_pos_emb.repeat(1, M_dec + 1, 1)[:, 1 : L_dec + 1, :]
-        dec_ctx = dec_ctx + patch_pos
-
         fine_off = dec_start_tok - enc_start_tok
-        fine_src = (
-            skips_enc[0][:, fine_off : fine_off + L_dec, :]
-            if self.config.use_unet_skips
-            else x_win[:, fine_off : fine_off + L_dec, :]
-        )
-        gate = torch.sigmoid(self.fuse_gate(torch.cat([dec_ctx, fine_src], dim=-1)))
-        fused = dec_ctx + gate * fine_src
+
+        if self.up_stages is None:
+            # Upsampler-free fast path: skip down_stages, up_stages, and h_bb_buf completely!
+            h0_win = self.enc_pre(x_win, pos_offset=enc_start_tok)
+            fine_src = h0_win[:, fine_off : fine_off + L_dec, :] if self.config.use_unet_skips else x_win[:, fine_off : fine_off + L_dec, :]
+            fused = fine_src + patch_pos
+        else:
+            _, skips_enc = self._encode_strided(x_win, pos_offset=enc_start_tok)
+
+            # Build dec_ctx covering [dec_start_bb .. M] of [bos_latent, h_bb[0..M-1]]:
+            # For an incomplete final chunk (pad_len > 0), append 1 dummy zero latent (unreachable at T-1).
+            if dec_start_bb == 0:
+                parts = [self.bos_latent.expand(B, 1, -1)]
+                if M_complete > 0:
+                    parts.append(h_bb_buf[:, 0 - h_bb_buf_start : M_complete - h_bb_buf_start, :])
+                if pad_len > 0:
+                    parts.append(torch.zeros(B, 1, self.embed_dim, device=x_emb_buf.device, dtype=x_emb_buf.dtype))
+                dec_ctx = torch.cat(parts, dim=1)
+            else:
+                parts = [h_bb_buf[:, (dec_start_bb - 1) - h_bb_buf_start : M_complete - h_bb_buf_start, :]]
+                if pad_len > 0:
+                    parts.append(torch.zeros(B, 1, self.embed_dim, device=x_emb_buf.device, dtype=x_emb_buf.dtype))
+                dec_ctx = torch.cat(parts, dim=1)
+
+            mid_idx = 0
+            cur_pos_off = dec_start_bb
+            for k, stage in enumerate(self.up_stages):
+                dec_ctx = stage(dec_ctx, pos_offset=cur_pos_off)
+                cur_pos_off *= stage.stride
+                res_idx = n_stages - 1 - k
+                if res_idx > 0:
+                    c_r = self.cum_strides[res_idx]
+                    target_len = L_dec // c_r + 1
+                    dec_ctx = dec_ctx[:, :target_len, :]
+                    if self.config.use_unet_skips:
+                        skip_enc = skips_enc[res_idx]
+                        if dec_start_bb == 0:
+                            bos_s = self.mid_skip_bos[mid_idx].expand(B, 1, -1)
+                            skip_ext = torch.cat([bos_s, skip_enc], dim=1)
+                        else:
+                            enc_start_r = enc_start_tok // c_r
+                            dec_start_r = dec_start_tok // c_r
+                            off_r = (dec_start_r - 1) - enc_start_r
+                            skip_ext = skip_enc[:, off_r : off_r + target_len, :]
+                        gate = torch.sigmoid(self.mid_skip_gates[mid_idx](torch.cat([dec_ctx, skip_ext], dim=-1)))
+                        dec_ctx = dec_ctx + gate * skip_ext
+                        mid_idx += 1
+
+            dec_ctx = dec_ctx[:, 1 : L_dec + 1, :]
+            dec_ctx = dec_ctx + patch_pos
+
+            fine_src = (
+                skips_enc[0][:, fine_off : fine_off + L_dec, :]
+                if self.config.use_unet_skips
+                else x_win[:, fine_off : fine_off + L_dec, :]
+            )
+            gate = torch.sigmoid(self.fuse_gate(torch.cat([dec_ctx, fine_src], dim=-1)))
+            fused = dec_ctx + gate * fine_src
 
         if isinstance(self.dec_post, CausalGlobalCrossAttentionStack):
             y = self.dec_post(fused, cached_kvs=cross_kvs, mem_mask=cross_mem_mask, pos_offset=dec_start_tok)
@@ -508,7 +627,8 @@ class LearnedTokenizerModel(LearnedTokenizerPreTrainedModel, BaseModelMixin):
         x_emb: torch.Tensor,
         attention_mask: torch.Tensor | None = None,
         return_aux: bool = False,
-    ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor | None]:
+        return_h_bb: bool = False,
+    ) -> torch.Tensor | tuple[torch.Tensor, ...]:
         """Forward pass from raw token/byte embeddings (B, T, d_local) -> (B, T, d_local).
 
         Exposed separately so exact Jacobian causality tests can differentiate w.r.t. x_emb.
@@ -522,7 +642,13 @@ class LearnedTokenizerModel(LearnedTokenizerPreTrainedModel, BaseModelMixin):
             h_bb = self._run_backbone(z, attention_mask=attention_mask)
             y = self.dec_post(self.from_backbone(h_bb) + h_local)
             out = self.ln_f(y)
-            return (out, None) if return_aux else out
+            if return_aux and return_h_bb:
+                return out, None, h_bb
+            if return_aux:
+                return out, None
+            if return_h_bb:
+                return out, h_bb
+            return out
 
         # Handle non-multiple lengths cleanly (e.g. during generation) by causal right-padding
         pad_len = (S - (T % S)) % S
@@ -542,44 +668,46 @@ class LearnedTokenizerModel(LearnedTokenizerPreTrainedModel, BaseModelMixin):
         n_stages = len(self.down_stages)
 
         # 2) Native Transformer backbone at compressed resolution M = L // S
-        # Note: if attention_mask is passed at fine resolution, pool causally (any valid token)
         bb_mask = None
         if attention_mask is not None:
             am = F.pad(attention_mask, (0, pad_len), value=0) if pad_len > 0 else attention_mask
             bb_mask = am.view(B, M, S).amax(dim=-1)
-        h_bb = self._run_backbone(h, attention_mask=bb_mask)  # (B, M, D)
+        need_taps = self.cross_attn_tap_indices is not None
+        if need_taps:
+            h_bb, tap_outs = self._run_backbone(h, attention_mask=bb_mask, return_taps=True)
+        else:
+            h_bb = self._run_backbone(h, attention_mask=bb_mask)
+            tap_outs = [h_bb]
 
-        # 3) Strictly causal hierarchical U-Net decoder aligned to HF next-token convention:
-        # Prepend bos_latent -> length M+1. Upsampled position p in [0 .. L+S-1] uses backbone
-        # latents <= (p // S) - 1, which saw raw inputs <= (p // S)*S - 1.
-        # Slicing dec_ctx[:, 1 : L+1] aligns HF position t with p = t + 1, so position t ONLY
-        # accesses raw inputs <= ((t+1)//S)*S - 1 <= t (exact 0..S-1 staleness, zero leakage!).
-        dec_ctx = torch.cat([self.bos_latent.expand(B, 1, -1), h_bb], dim=1)  # (B, M+1, D)
-        mem_global = dec_ctx
-        mid_idx = 0
-        for k, stage in enumerate(self.up_stages):
-            dec_ctx = stage(dec_ctx)
-            res_idx = n_stages - 1 - k
-            if res_idx > 0:
-                target_len = L // self.cum_strides[res_idx] + 1
-                dec_ctx = dec_ctx[:, :target_len, :]
-                if self.config.use_unet_skips:
-                    skip_enc = skips[res_idx]  # (B, L // cum_stride, C_r)
-                    bos_s = self.mid_skip_bos[mid_idx].expand(B, 1, -1)
-                    skip_ext = torch.cat([bos_s, skip_enc], dim=1)  # (B, target_len, C_r)
-                    gate = torch.sigmoid(self.mid_skip_gates[mid_idx](torch.cat([dec_ctx, skip_ext], dim=-1)))
-                    dec_ctx = dec_ctx + gate * skip_ext
-                    mid_idx += 1
-
-        # Slice to align p = t + 1 with HF position t in [0 .. L-1]
-        dec_ctx = dec_ctx[:, 1 : L + 1, :]
+        # 3) Strictly causal decoder aligned to HF next-token convention
+        mem_global = self._build_cross_attn_mems(h_bb, tap_outs)
         patch_pos = self.patch_pos_emb.repeat(1, M + 1, 1)[:, 1 : L + 1, :]
-        dec_ctx = dec_ctx + patch_pos
-
-        # Fuse fine encoder skip (enc_skips[0][:, t] already sees <= t, exact causal alignment!)
         fine_src = skips[0] if self.config.use_unet_skips else x_in
-        gate = torch.sigmoid(self.fuse_gate(torch.cat([dec_ctx, fine_src], dim=-1)))
-        fused = dec_ctx + gate * fine_src
+
+        if self.up_stages is None:
+            # Upsampler-free: feed clean fine local stream directly into Flash-GQA Cross-Attn!
+            fused = fine_src + patch_pos
+        else:
+            dec_ctx = torch.cat([self.bos_latent.expand(B, 1, -1), h_bb], dim=1)  # (B, M+1, D)
+            mid_idx = 0
+            for k, stage in enumerate(self.up_stages):
+                dec_ctx = stage(dec_ctx)
+                res_idx = n_stages - 1 - k
+                if res_idx > 0:
+                    target_len = L // self.cum_strides[res_idx] + 1
+                    dec_ctx = dec_ctx[:, :target_len, :]
+                    if self.config.use_unet_skips:
+                        skip_enc = skips[res_idx]
+                        bos_s = self.mid_skip_bos[mid_idx].expand(B, 1, -1)
+                        skip_ext = torch.cat([bos_s, skip_enc], dim=1)
+                        gate = torch.sigmoid(self.mid_skip_gates[mid_idx](torch.cat([dec_ctx, skip_ext], dim=-1)))
+                        dec_ctx = dec_ctx + gate * skip_ext
+                        mid_idx += 1
+
+            dec_ctx = dec_ctx[:, 1 : L + 1, :]
+            dec_ctx = dec_ctx + patch_pos
+            gate = torch.sigmoid(self.fuse_gate(torch.cat([dec_ctx, fine_src], dim=-1)))
+            fused = dec_ctx + gate * fine_src
 
         if isinstance(self.dec_post, CausalGlobalCrossAttentionStack):
             mem_mask = (
@@ -595,7 +723,13 @@ class LearnedTokenizerModel(LearnedTokenizerPreTrainedModel, BaseModelMixin):
         if pad_len > 0:
             y = y[:, :T, :]
         out = self.ln_f(y)
-        return (out, fsq_aux) if return_aux else out
+        if return_aux and return_h_bb:
+            return out, fsq_aux, h_bb
+        if return_aux:
+            return out, fsq_aux
+        if return_h_bb:
+            return out, h_bb
+        return out
 
     def forward(
         self,
@@ -613,16 +747,29 @@ class LearnedTokenizerModel(LearnedTokenizerPreTrainedModel, BaseModelMixin):
         assert input_ids is not None
 
         x_emb = self._embed_tokens(input_ids)
-        need_aux = self.training and self.config.fsq_contrastive_weight > 0.0
-        if need_aux:
+        need_fsq = self.training and self.config.fsq_contrastive_weight > 0.0
+        need_mtp = self.training and (self.mtp_proj is not None) and (self.config.mtp_loss_weight > 0.0)
+        fsq_con_loss = None
+        mtp_loss = None
+        if need_fsq and need_mtp:
+            hidden_states, fsq_con_loss, h_bb = self.forward_from_embeddings(
+                x_emb, attention_mask=attention_mask, return_aux=True, return_h_bb=True
+            )
+            mtp_loss = self._compute_mtp_loss(h_bb, input_ids)
+        elif need_fsq:
             hidden_states, fsq_con_loss = self.forward_from_embeddings(
                 x_emb, attention_mask=attention_mask, return_aux=True
             )
+        elif need_mtp:
+            hidden_states, h_bb = self.forward_from_embeddings(
+                x_emb, attention_mask=attention_mask, return_h_bb=True
+            )
+            mtp_loss = self._compute_mtp_loss(h_bb, input_ids)
         else:
             hidden_states = self.forward_from_embeddings(x_emb, attention_mask=attention_mask)
-            fsq_con_loss = None
         return BaseModelOutputWithPast(
             last_hidden_state=hidden_states,
             past_key_values=None,
             fsq_contrastive_loss=fsq_con_loss,
+            mtp_loss=mtp_loss,
         )

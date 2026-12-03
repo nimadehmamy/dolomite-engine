@@ -22,10 +22,15 @@
 #   bpe_crossattn (1 arm):  lt_400M_bpe_cl100k_s2_crossattn_32B.yml
 #   byte_crossattn (2 arms): lt_400M_byte_s4_crossattn_32B.yml + lt_400M_byte_s8_crossattn_32B.yml
 #
-#   all (8 arms — pyramids + crossattn + crossattn_ext + factorized cl100k paper control)
+#   crossattn_v2 (3 arms — Wave 5 Upsampler-Free + Multi-Depth Backbone Cross-Attn + Training-Only MTP):
+#     - lt_400M_compact4k_s4_crossattn_v2_32B.yml              (400.6M, 21L d=1024 + 4L Multi-Depth XA + MTP, 2.73x KV, ~6.2 MB/s)
+#     - lt_400M_compact4k_s2_crossattn_v2_32B.yml              (395.3M, 21L d=1024 + 4L Multi-Depth XA + MTP, 1.36x KV, ~3.8 MB/s)
+#     - lt_400M_bpe_cl100k_s2_crossattn_v2_32B.yml             (394.3M, 18L d=1024 + 4L Multi-Depth XA + MTP, 2.00x KV, ~5.1 MB/s)
+#
+#   all (11 arms — pyramids + crossattn + crossattn_ext + crossattn_v2 + factorized cl100k paper control)
 #
 # Usage:
-#   experiments/learned-tokenizer/scripts/submit_wave4_improved_pyramids.sh [--dry-run] [group=crossattn_ext|bpe_crossattn|byte_crossattn|crossattn|pyramids|contrastive|all] [gpus=8] [partition=gpu-mid] [qos=""] [eval_partition=gpu-low] [eval_qos=burst]
+#   experiments/learned-tokenizer/scripts/submit_wave4_improved_pyramids.sh [--dry-run] [group=crossattn_v2|crossattn_ext|bpe_crossattn|byte_crossattn|crossattn|pyramids|contrastive|all] [gpus=8] [partition=gpu-mid] [qos=""] [eval_partition=gpu-low] [eval_qos=burst]
 
 set -euo pipefail
 
@@ -76,10 +81,17 @@ CROSSATTN_EXT_CONFIGS=(
     "${BYTE_CROSSATTN_CONFIGS[@]}"
 )
 
+CROSSATTN_V2_CONFIGS=(
+    "configs/learned_tokenizer/lt_400M_compact4k_s4_crossattn_v2_32B.yml"
+    "configs/learned_tokenizer/lt_400M_compact4k_s2_crossattn_v2_32B.yml"
+    "configs/learned_tokenizer/lt_400M_bpe_cl100k_s2_crossattn_v2_32B.yml"
+)
+
 ALL_CONFIGS=(
     "${PYRAMID_CONFIGS[@]}"
     "${CROSSATTN_CONFIGS[@]}"
     "${CROSSATTN_EXT_CONFIGS[@]}"
+    "${CROSSATTN_V2_CONFIGS[@]}"
     "configs/learned_tokenizer/lt_400M_bpe_cl100k_factorized_32B.yml"
 )
 
@@ -90,9 +102,10 @@ case "$GROUP" in
     bpe_crossattn)  CONFIGS=("${BPE_CROSSATTN_CONFIGS[@]}") ;;
     byte_crossattn) CONFIGS=("${BYTE_CROSSATTN_CONFIGS[@]}") ;;
     crossattn_ext)  CONFIGS=("${CROSSATTN_EXT_CONFIGS[@]}") ;;
+    crossattn_v2)   CONFIGS=("${CROSSATTN_V2_CONFIGS[@]}") ;;
     all)            CONFIGS=("${ALL_CONFIGS[@]}") ;;
     *)
-        echo "ERROR: unknown group '$GROUP' (expected: crossattn_ext, bpe_crossattn, byte_crossattn, crossattn, contrastive, pyramids, or all)" >&2
+        echo "ERROR: unknown group '$GROUP' (expected: crossattn_v2, crossattn_ext, bpe_crossattn, byte_crossattn, crossattn, contrastive, pyramids, or all)" >&2
         exit 1
         ;;
 esac

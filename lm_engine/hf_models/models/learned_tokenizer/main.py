@@ -176,6 +176,8 @@ class LearnedTokenizerForCausalLM(LearnedTokenizerPreTrainedModel, CausalLMModel
             h_bb_keep = dec_lb_bb + 2
             x_keep_tok = (dec_lb_bb + enc_lb_bb + 2) * S
             M0 = T0 // S
+            use_cross_kv = isinstance(tr.dec_post, CausalGlobalCrossAttentionStack)
+            need_taps = use_cross_kv and (tr.cross_attn_tap_indices is not None)
             if M0 > 0:
                 z0, _ = tr._encode_strided(x_emb0[:, : M0 * S, :])
                 bb_am = (
@@ -183,7 +185,11 @@ class LearnedTokenizerForCausalLM(LearnedTokenizerPreTrainedModel, CausalLMModel
                     if attention_mask is not None
                     else None
                 )
-                h_bb0 = tr._run_backbone(z0, attention_mask=bb_am, past_key_values=bb_cache)
+                if need_taps:
+                    h_bb0, tap_outs0 = tr._run_backbone(z0, attention_mask=bb_am, past_key_values=bb_cache, return_taps=True)
+                else:
+                    h_bb0 = tr._run_backbone(z0, attention_mask=bb_am, past_key_values=bb_cache)
+                    tap_outs0 = [h_bb0]
                 h_bb_buf_start = max(0, M0 - h_bb_keep)
                 h_bb_buf = h_bb0[:, h_bb_buf_start:, :]
             else:
@@ -194,15 +200,27 @@ class LearnedTokenizerForCausalLM(LearnedTokenizerPreTrainedModel, CausalLMModel
                 )
                 h_bb_buf_start = 0
                 h_bb_buf = torch.empty((B, 0, tr.embed_dim), dtype=x_emb0.dtype, device=x_emb0.device)
+                tap_outs0 = None
 
-            use_cross_kv = isinstance(tr.dec_post, CausalGlobalCrossAttentionStack)
             if use_cross_kv:
-                mem0 = (
-                    torch.cat([tr.bos_latent.expand(B, 1, -1), h_bb0], dim=1)
-                    if M0 > 0
-                    else tr.bos_latent.expand(B, 1, -1)
-                )
-                cross_kvs = [blk.project_kv(mem0, k_start_slot=0) for blk in tr.dec_post.blocks]
+                if need_taps and tr.tap_bos is not None:
+                    n_dec = len(tr.dec_post.blocks)
+                    cross_kvs = []
+                    for idx_c, blk in enumerate(tr.dec_post.blocks):
+                        bos_c = tr.bos_latent if idx_c == n_dec - 1 else tr.tap_bos[idx_c]
+                        mem_c = (
+                            torch.cat([bos_c.expand(B, 1, -1), tap_outs0[idx_c]], dim=1)
+                            if M0 > 0
+                            else bos_c.expand(B, 1, -1)
+                        )
+                        cross_kvs.append(blk.project_kv(mem_c, k_start_slot=0))
+                else:
+                    mem0 = (
+                        torch.cat([tr.bos_latent.expand(B, 1, -1), h_bb0], dim=1)
+                        if M0 > 0
+                        else tr.bos_latent.expand(B, 1, -1)
+                    )
+                    cross_kvs = [blk.project_kv(mem0, k_start_slot=0) for blk in tr.dec_post.blocks]
                 cross_mem_mask = (
                     torch.cat(
                         [torch.ones((B, 1), dtype=torch.bool, device=generated.device), bb_am.to(torch.bool)], dim=1
@@ -306,10 +324,17 @@ class LearnedTokenizerForCausalLM(LearnedTokenizerPreTrainedModel, CausalLMModel
                     if bb_am is not None:
                         new_bb_am = attention_mask[:, T - S : T].amax(dim=-1, keepdim=True)
                         bb_am = torch.cat([bb_am, new_bb_am], dim=1)
-                    h_bb_new = tr._run_backbone(z_new, attention_mask=bb_am, past_key_values=bb_cache)
+                    if need_taps:
+                        h_bb_new, tap_outs_new = tr._run_backbone(
+                            z_new, attention_mask=bb_am, past_key_values=bb_cache, return_taps=True
+                        )
+                    else:
+                        h_bb_new = tr._run_backbone(z_new, attention_mask=bb_am, past_key_values=bb_cache)
+                        tap_outs_new = None
                     if use_cross_kv:
                         for idx_c, blk_c in enumerate(tr.dec_post.blocks):
-                            kn, vn = blk_c.project_kv(h_bb_new, k_start_slot=M_complete)
+                            mem_step = tap_outs_new[idx_c] if (need_taps and tap_outs_new is not None) else h_bb_new
+                            kn, vn = blk_c.project_kv(mem_step, k_start_slot=M_complete)
                             cross_kvs[idx_c] = (
                                 torch.cat([cross_kvs[idx_c][0], kn], dim=2),
                                 torch.cat([cross_kvs[idx_c][1], vn], dim=2),
