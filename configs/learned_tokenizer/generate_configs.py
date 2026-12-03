@@ -55,6 +55,10 @@ def build_h100_config(
     lr: float = 1.0e-3,
     wandb_project: str = "learned-tokenizer-400m-32B",
     token_milestones_b: list[float] | None = None,
+    gradient_checkpointing_method: str | None = "block",
+    kernels: list[str] | None = None,
+    save_root: str = "/proj/dmfexp/nima/checkpoints/learned_tokenizer_32B",
+    eval_interval: int = 2000,
 ) -> tuple[str, dict]:
     if token_milestones_b is None:
         token_milestones_b = [4, 8, 16, 24, 32]
@@ -71,13 +75,13 @@ def build_h100_config(
             "tuning_method": "pretraining",
         },
         "save_args": {
-            "save_path": f"/proj/dmfexp/nima/checkpoints/learned_tokenizer_32B/{name}",
+            "save_path": f"{save_root}/{name}",
             "save_interval": 500,
             "max_to_keep": 2,
             "token_milestones_b": token_milestones_b,
         },
         "load_args": {
-            "load_path": f"/proj/dmfexp/nima/checkpoints/learned_tokenizer_32B/{name}",
+            "load_path": f"{save_root}/{name}",
         },
         "logging_args": {
             "log_interval": 10,
@@ -89,7 +93,7 @@ def build_h100_config(
         },
         "training_parameters": {
             "num_training_steps": num_steps,
-            "eval_interval": 2000,
+            "eval_interval": eval_interval,
             "eval_during_training": True,
             "micro_batch_size": micro_batch_size,
             "gradient_accumulation_steps": grad_accum,
@@ -116,11 +120,13 @@ def build_h100_config(
         },
         "distributed_args": {
             "fsdp_algorithm": 2,
-            "gradient_checkpointing_method": "block",
+            **({"gradient_checkpointing_method": gradient_checkpointing_method} if gradient_checkpointing_method else {}),
             "torch_compile": True,
             "stage": 0,
         },
     }
+    if kernels:
+        cfg["kernel_args"] = {"kernels": list(kernels)}
     return comment, cfg
 
 
@@ -1403,6 +1409,185 @@ def main() -> None:
         smoke_xattn_v2,
     )
 
+    # =========================================================================
+    # 1B / 16B-Token Scaling Pilot (16x H100 = 2 nodes x 8 GPUs per arm)
+    # Exact byte-matched budget using measured 4-shard cmix B/tok:
+    #   cl100k = 4.4105 B/tok, compact4k = 3.0098 B/tok -> 16.0B cl100k = 70.57 GB UTF-8
+    # Accelerated stack: no block grad-ckpt + XMA (rmsnorm, swiglu_packed,
+    # fused_linear_cross_entropy) + high mbs (ga=1..2) + DDP (stage=0) + torch.compile.
+    # =========================================================================
+    BPT_CL100K_CMIX = 4.4105
+    BPT_C4K_CMIX = 3.0098
+    target_bytes_16b = 16.0e9 * BPT_CL100K_CMIX  # 70.568 GB raw UTF-8
+    n_gpus_1b = 16
+    xma_kernels = ["rmsnorm", "swiglu_packed", "fused_linear_cross_entropy"]
+    save_root_1b = "/proj/dmfexp/nima/checkpoints/learned_tokenizer_1B_16B"
+    wandb_proj_1b = "learned-tokenizer-1B-16B"
+
+    def milestones_16b(bpt: float, total_toks_b: float) -> list[float]:
+        ms = [round(m * BPT_CL100K_CMIX / bpt, 2) for m in [4.0, 8.0, 12.0, 14.0, 16.0]]
+        ms[-1] = min(ms[-1], round(total_toks_b - 0.05, 2))
+        return ms
+
+    # --- 1B Anchor: Standard cl100k 100k BPE (15L d=2048, inter=6144, 16H, 1,023.51M total) ---
+    sm1b_bpe, mlp1b_bpe = make_backbone_blocks(15, hidden_size=2048, intermediate_size=6144, num_heads=16)
+    m_1b_bpe = {
+        "model_type": "gpt_base",
+        "vocab_size": 100352,
+        "hidden_size": 2048,
+        "num_layers": 15,
+        "max_position_embeddings": 4096,
+        "normalization_function": "rmsnorm",
+        "layer_norm_epsilon": 1.0e-5,
+        "position_embedding_type": "rope",
+        "rope_dim": 128,
+        "initializer_range": 0.02,
+        "init_method": "normal",
+        "tie_word_embeddings": True,
+        "num_iterations": 0,
+        "num_pre_layers": 0,
+        "num_post_layers": 0,
+        "bos_token_id": 100257,
+        "eos_token_id": 100257,
+        "pad_token_id": 100256,
+        "bytes_per_token": BPT_CL100K_CMIX,
+        "sequence_mixer_blocks": sm1b_bpe,
+        "mlp_blocks": mlp1b_bpe,
+    }
+    toks_per_step_1b_bpe = n_gpus_1b * 8 * 1 * 4096  # 524,288 tok/step (ga=1!)
+    steps_1b_bpe = int(round(target_bytes_16b / (toks_per_step_1b_bpe * BPT_CL100K_CMIX)))  # 30,518
+    ds_1b_bpe = native_megatron_ds("lt_1B_bpe_cl100k_16B", seq_len=4096)
+    ds_1b_bpe["class_args"]["data_cache_path"] = "/proj/dmfexp/nima/.cache/megatron_lt_1B/lt_1B_bpe_cl100k_16B"
+    write_yaml(
+        OUT_DIR / "lt_1B_bpe_cl100k_16B.yml",
+        *build_h100_config(
+            name="lt_1B_bpe_cl100k_16B",
+            comment=(
+                "1B Scaling Anchor: Standard Dense cl100k/Granite 100k BPE (1,023.51M total: 205.52M emb + 817.99M 15L d=2048 backbone).\n"
+                "Accelerated 16x H100 (2 nodes x 8 GPUs): NO block grad-ckpt + XMA (rmsnorm, swiglu_packed, fused_linear_cross_entropy) + DDP + torch.compile.\n"
+                f"16x GPU: mbs=8 x ga=1 x 4096 tok = 524,288 tok/step (2.312 MB/step) x {steps_1b_bpe} steps = 70.57 GB UTF-8 (16.0B cl100k)."
+            ),
+            model_cfg=m_1b_bpe,
+            tokenizer_name=granite_tok,
+            dataset_entry=ds_1b_bpe,
+            micro_batch_size=8,
+            grad_accum=1,
+            num_steps=steps_1b_bpe,
+            warmup_steps=1000,
+            decay_steps=max(1000, steps_1b_bpe // 10),
+            lr=6.0e-4,
+            wandb_project=wandb_proj_1b,
+            token_milestones_b=milestones_16b(BPT_CL100K_CMIX, steps_1b_bpe * toks_per_step_1b_bpe / 1e9),
+            gradient_checkpointing_method=None,
+            kernels=xma_kernels,
+            save_root=save_root_1b,
+            eval_interval=1500,
+        ),
+    )
+
+    # --- 1B Contender #1: Compact-4k Pure Causal Conv1D k=5, s=1 (18L d=2048, d_local=768, ~999.6M total) ---
+    sm1b_c4k, mlp1b_c4k = make_backbone_blocks(18, hidden_size=2048, intermediate_size=6144, num_heads=16)
+    m_1b_c4k_conv = {
+        "model_type": "learned_tokenizer",
+        "vocab_size": 4096,
+        "d_local": 768,
+        "hidden_size": 2048,
+        "num_layers": 18,
+        "max_position_embeddings": 4096,
+        "normalization_function": "rmsnorm",
+        "layer_norm_epsilon": 1.0e-5,
+        "position_embedding_type": "rope",
+        "rope_dim": 128,
+        "initializer_range": 0.02,
+        "init_method": "normal",
+        "tie_word_embeddings": True,
+        "bos_token_id": 4095,
+        "eos_token_id": 4095,
+        "pad_token_id": 4095,
+        "strides": [1],
+        "block_type": "conv",
+        "enc_pre_layers": 2,
+        "dec_post_layers": 1,
+        "res_kernel_size": 5,
+        "bytes_per_token": BPT_C4K_CMIX,
+        "sequence_mixer_blocks": sm1b_c4k,
+        "mlp_blocks": mlp1b_c4k,
+    }
+    toks_per_step_1b_c4k = n_gpus_1b * 6 * 2 * 4096  # 786,432 pcs/step (~2.367 MB/step, matches bpe_cl100k!)
+    steps_1b_c4k = int(round(target_bytes_16b / (toks_per_step_1b_c4k * BPT_C4K_CMIX)))  # 29,813
+    write_yaml(
+        OUT_DIR / "lt_1B_compact4k_conv_s1_16B.yml",
+        *build_h100_config(
+            name="lt_1B_compact4k_conv_s1_16B",
+            comment=(
+                "1B Scaling Contender #1: Compact-4k Pure Causal Conv1D k=5, s=1 (~1.00B total: 3.15M emb + ~15M conv/proj d_loc=768 + 981.6M 18L d=2048 backbone).\n"
+                "Accelerated 16x H100 (2 nodes x 8 GPUs): NO block grad-ckpt + XMA (rmsnorm, swiglu_packed, fused_linear_cross_entropy) + DDP + torch.compile.\n"
+                f"16x GPU: mbs=6 x ga=2 x 4096 pcs = 786,432 pcs/step (2.367 MB/step) x {steps_1b_c4k} steps = 70.57 GB UTF-8 (exact byte match to 16.0B cl100k)."
+            ),
+            model_cfg=m_1b_c4k_conv,
+            tokenizer_name="tokenizers/compact4k",
+            dataset_entry=retok_ds("compact4k", seq_len=4096, c4k_json="tokenizers/compact4k/compact4k_vocab.json"),
+            micro_batch_size=6,
+            grad_accum=2,
+            num_steps=steps_1b_c4k,
+            warmup_steps=1000,
+            decay_steps=max(1000, steps_1b_c4k // 10),
+            lr=6.0e-4,
+            wandb_project=wandb_proj_1b,
+            token_milestones_b=milestones_16b(BPT_C4K_CMIX, steps_1b_c4k * toks_per_step_1b_c4k / 1e9),
+            gradient_checkpointing_method=None,
+            kernels=xma_kernels,
+            save_root=save_root_1b,
+            eval_interval=1500,
+        ),
+    )
+
+
+def verify_1b_configs() -> None:
+    """Validate TrainingArgs schema, kernel_args, and exact meta-device parameter counts for 1B configs."""
+    import sys
+    import torch
+    from transformers import AutoConfig, AutoModelForCausalLM
+    import lm_engine.hf_models  # noqa: F401 (registers gpt_base / learned_tokenizer)
+    from lm_engine.arguments import TrainingArgs
+
+    repo_root = OUT_DIR.parent.parent
+    if str(repo_root) not in sys.path:
+        sys.path.insert(0, str(repo_root))
+
+    for fname in ["lt_1B_bpe_cl100k_16B.yml", "lt_1B_compact4k_conv_s1_16B.yml"]:
+        raw = yaml.safe_load((OUT_DIR / fname).read_text())
+        args = TrainingArgs(**raw)
+        cfg = AutoConfig.for_model(**raw["model_args"]["pretrained_config"])
+        with torch.device("meta"):
+            model = AutoModelForCausalLM.from_config(cfg)
+        # Count unique parameters (respecting weight tying)
+        seen = set()
+        total = 0
+        emb = 0
+        bb = 0
+        for name, p in model.named_parameters():
+            if id(p) in seen:
+                continue
+            seen.add(id(p))
+            n = p.numel()
+            total += n
+            if "wte" in name or "lm_head" in name:
+                emb += n
+            elif ".h." in name:
+                bb += n
+        loc = total - emb - bb
+        kernels = [k.value for k in args.kernel_args.kernels]
+        gc = args.distributed_args.gradient_checkpointing_method
+        print(
+            f"VERIFY {fname}: total={total/1e6:.2f}M (emb={emb/1e6:.2f}M, loc={loc/1e6:.2f}M, bb={bb/1e6:.2f}M) "
+            f"| mbs={args.training_parameters.micro_batch_size} ga={args.training_parameters.gradient_accumulation_steps} "
+            f"steps={args.training_parameters.num_training_steps} | gc={gc} | kernels={kernels}"
+        )
+
 
 if __name__ == "__main__":
+    import sys
     main()
+    if "--verify" in sys.argv:
+        verify_1b_configs()

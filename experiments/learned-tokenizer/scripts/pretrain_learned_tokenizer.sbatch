@@ -138,6 +138,7 @@ if [[ "$NNODES" -eq 1 ]]; then
         --config "${RUN_CONFIG}"
 else
     srun --kill-on-bad-exit=1 bash -c "
+        mkdir -p '${TORCHINDUCTOR_CACHE_DIR}' '${TRITON_CACHE_DIR}'
         torchrun \
             --nnodes=${NNODES} \
             --nproc_per_node=${GPUS_PER_NODE} \
