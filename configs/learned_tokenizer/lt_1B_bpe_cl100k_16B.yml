@@ -1,5 +1,5 @@
 # 1B Scaling Anchor: Standard Dense cl100k/Granite 100k BPE (1,023.51M total: 205.52M emb + 817.99M 15L d=2048 backbone).
-# Accelerated 16x H100 (2 nodes x 8 GPUs): NO block grad-ckpt + XMA (rmsnorm, swiglu_packed, fused_linear_cross_entropy) + DDP + torch.compile.
+# Accelerated 16x H100 (2 nodes x 8 GPUs): NO block grad-ckpt + XMA fused_linear_cross_entropy + DDP + torch.compile.
 # 16x GPU: mbs=8 x ga=1 x 4096 tok = 524,288 tok/step (2.312 MB/step) x 30518 steps = 70.57 GB UTF-8 (16.0B cl100k).
 datasets:
 - class_name: MegatronDataset
@@ -215,6 +215,4 @@ distributed_args:
   stage: 0
 kernel_args:
   kernels:
-  - rmsnorm
-  - swiglu_packed
   - fused_linear_cross_entropy

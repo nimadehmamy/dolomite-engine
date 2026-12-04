@@ -1,5 +1,5 @@
 # 1B Scaling Contender #1: Compact-4k Pure Causal Conv1D k=5, s=1 (~1.00B total: 3.15M emb + ~15M conv/proj d_loc=768 + 981.6M 18L d=2048 backbone).
-# Accelerated 16x H100 (2 nodes x 8 GPUs): NO block grad-ckpt + XMA (rmsnorm, swiglu_packed, fused_linear_cross_entropy) + DDP + torch.compile.
+# Accelerated 16x H100 (2 nodes x 8 GPUs): NO block grad-ckpt + XMA fused_linear_cross_entropy + DDP + torch.compile.
 # 16x GPU: mbs=6 x ga=2 x 4096 pcs = 786,432 pcs/step (2.367 MB/step) x 29813 steps = 70.57 GB UTF-8 (exact byte match to 16.0B cl100k).
 datasets:
 - class_name: RetokenizedMegatronDataset
@@ -246,6 +246,4 @@ distributed_args:
   stage: 0
 kernel_args:
   kernels:
-  - rmsnorm
-  - swiglu_packed
   - fused_linear_cross_entropy
