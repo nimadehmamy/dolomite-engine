@@ -452,10 +452,10 @@ class COSParquetHandler(ParquetHandler):
 
     def _fetch(self, path):
         rel, key = self._cos_key(path)
-        local = os.path.join(self.cache_dir, rel)
+        local = os.path.join(self.cache_dir, str(os.getpid()), rel)
         if not (os.path.exists(local) and os.path.getsize(local) > 0):
             os.makedirs(os.path.dirname(local), exist_ok=True)
-            tmp = local + ".tmp"
+            tmp = local + "." + str(os.getpid()) + ".tmp"
             with self._s3().open_input_file(f"{self.bucket}/{key}") as s, open(tmp, "wb") as d:
                 shutil.copyfileobj(s, d, 16 * 1024 * 1024)
             os.replace(tmp, local)
@@ -1543,7 +1543,7 @@ def build_experimental_data_loader(cfg, tokenizer: TOKENIZER_TYPE):
             data,
             cfg.checkpoint_folder,
             cfg.checkpoint_interval,
-            cfg.batch_size * cfg.gradient_accumulation_steps / cfg.num_workers,  # cfg.batch_size,
+            cfg.batch_size * cfg.gradient_accumulation_steps / max(1, cfg.num_workers),  # cfg.batch_size,
         )
 
     return iter(torch.utils.data.DataLoader(data, num_workers=cfg.num_workers, batch_size=cfg.batch_size))
