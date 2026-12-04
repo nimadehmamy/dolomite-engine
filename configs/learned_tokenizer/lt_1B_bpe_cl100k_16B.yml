@@ -1,6 +1,6 @@
 # 1B Scaling Anchor: Standard Dense cl100k/Granite 100k BPE (1,023.51M total: 205.52M emb + 817.99M 15L d=2048 backbone).
-# Accelerated 16x H100 (2 nodes x 8 GPUs): NO block grad-ckpt + XMA fused_linear_cross_entropy + DDP + torch.compile.
-# 16x GPU: mbs=8 x ga=1 x 4096 tok = 524,288 tok/step (2.312 MB/step) x 30518 steps = 70.57 GB UTF-8 (16.0B cl100k).
+# Accelerated 16x H100 (2 nodes x 8 GPUs): NO block grad-ckpt + DDP (stage=0) + torch.compile (battle-tested PyTorch F.cross_entropy).
+# 16x GPU: mbs=4 x ga=2 x 4096 tok = 524,288 tok/step (2.312 MB/step) x 30518 steps = 70.57 GB UTF-8 (16.0B cl100k).
 datasets:
 - class_name: MegatronDataset
   data_name: Megatron
@@ -189,8 +189,8 @@ training_parameters:
   num_training_steps: 30518
   eval_interval: 1500
   eval_during_training: true
-  micro_batch_size: 8
-  gradient_accumulation_steps: 1
+  micro_batch_size: 4
+  gradient_accumulation_steps: 2
   gradient_clipping: 1.0
 optimizer_args:
   class_name: TorchAdamW
@@ -213,6 +213,3 @@ distributed_args:
   fsdp_algorithm: 2
   torch_compile: true
   stage: 0
-kernel_args:
-  kernels:
-  - fused_linear_cross_entropy

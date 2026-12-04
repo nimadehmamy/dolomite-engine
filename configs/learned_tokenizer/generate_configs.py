@@ -1413,15 +1413,15 @@ def main() -> None:
     # 1B / 16B-Token Scaling Pilot (16x H100 = 2 nodes x 8 GPUs per arm)
     # Exact byte-matched budget using measured 4-shard cmix B/tok:
     #   cl100k = 4.4105 B/tok, compact4k = 3.0098 B/tok -> 16.0B cl100k = 70.57 GB UTF-8
-    # Accelerated stack: no block grad-ckpt + XMA fused_linear_cross_entropy (2D reshaped in loss.py;
-    # note: xma.rmsnorm/swiglu_packed require 2D padding_free tensors, while torch.compile already
-    # fuses native RMSNorm + SwiGLU natively!) + high mbs (ga=1..2) + DDP (stage=0) + torch.compile.
+    # Accelerated stack: no block grad-ckpt + high mbs (ga=2) + DDP (stage=0) + torch.compile.
+    # (Avoids xma.fused_linear_cross_entropy which produced step-0 NaN with reduction="sum" over 32k tokens;
+    # at mbs=4 ga=2 for 100k BPE, fp32 logits are only 6.6 GB -> ~45 GB total VRAM with gc=None!)
     # =========================================================================
     BPT_CL100K_CMIX = 4.4105
     BPT_C4K_CMIX = 3.0098
     target_bytes_16b = 16.0e9 * BPT_CL100K_CMIX  # 70.568 GB raw UTF-8
     n_gpus_1b = 16
-    xma_kernels = ["fused_linear_cross_entropy"]
+    xma_kernels = None
     save_root_1b = "/proj/dmfexp/nima/checkpoints/learned_tokenizer_1B_16B"
     wandb_proj_1b = "learned-tokenizer-1B-16B"
 
@@ -1455,7 +1455,7 @@ def main() -> None:
         "sequence_mixer_blocks": sm1b_bpe,
         "mlp_blocks": mlp1b_bpe,
     }
-    toks_per_step_1b_bpe = n_gpus_1b * 8 * 1 * 4096  # 524,288 tok/step (ga=1!)
+    toks_per_step_1b_bpe = n_gpus_1b * 4 * 2 * 4096  # 524,288 tok/step
     steps_1b_bpe = int(round(target_bytes_16b / (toks_per_step_1b_bpe * BPT_CL100K_CMIX)))  # 30,518
     ds_1b_bpe = native_megatron_ds("lt_1B_bpe_cl100k_16B", seq_len=4096)
     ds_1b_bpe["class_args"]["data_cache_path"] = "/proj/dmfexp/nima/.cache/megatron_lt_1B/lt_1B_bpe_cl100k_16B"
@@ -1465,14 +1465,14 @@ def main() -> None:
             name="lt_1B_bpe_cl100k_16B",
             comment=(
                 "1B Scaling Anchor: Standard Dense cl100k/Granite 100k BPE (1,023.51M total: 205.52M emb + 817.99M 15L d=2048 backbone).\n"
-                "Accelerated 16x H100 (2 nodes x 8 GPUs): NO block grad-ckpt + XMA fused_linear_cross_entropy + DDP + torch.compile.\n"
-                f"16x GPU: mbs=8 x ga=1 x 4096 tok = 524,288 tok/step (2.312 MB/step) x {steps_1b_bpe} steps = 70.57 GB UTF-8 (16.0B cl100k)."
+                "Accelerated 16x H100 (2 nodes x 8 GPUs): NO block grad-ckpt + DDP (stage=0) + torch.compile (battle-tested PyTorch F.cross_entropy).\n"
+                f"16x GPU: mbs=4 x ga=2 x 4096 tok = 524,288 tok/step (2.312 MB/step) x {steps_1b_bpe} steps = 70.57 GB UTF-8 (16.0B cl100k)."
             ),
             model_cfg=m_1b_bpe,
             tokenizer_name=granite_tok,
             dataset_entry=ds_1b_bpe,
-            micro_batch_size=8,
-            grad_accum=1,
+            micro_batch_size=4,
+            grad_accum=2,
             num_steps=steps_1b_bpe,
             warmup_steps=1000,
             decay_steps=max(1000, steps_1b_bpe // 10),
@@ -1522,7 +1522,7 @@ def main() -> None:
             name="lt_1B_compact4k_conv_s1_16B",
             comment=(
                 "1B Scaling Contender #1: Compact-4k Pure Causal Conv1D k=5, s=1 (~1.00B total: 3.15M emb + ~15M conv/proj d_loc=768 + 981.6M 18L d=2048 backbone).\n"
-                "Accelerated 16x H100 (2 nodes x 8 GPUs): NO block grad-ckpt + XMA fused_linear_cross_entropy + DDP + torch.compile.\n"
+                "Accelerated 16x H100 (2 nodes x 8 GPUs): NO block grad-ckpt + DDP (stage=0) + torch.compile (battle-tested PyTorch F.cross_entropy).\n"
                 f"16x GPU: mbs=6 x ga=2 x 4096 pcs = 786,432 pcs/step (2.367 MB/step) x {steps_1b_c4k} steps = 70.57 GB UTF-8 (exact byte match to 16.0B cl100k)."
             ),
             model_cfg=m_1b_c4k_conv,
