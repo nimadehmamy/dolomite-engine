@@ -1543,6 +1543,195 @@ def main() -> None:
         ),
     )
 
+    # --- 1B Control A: Factorized cl100k 100k BPE (17L d=2048, d_local=768, ZERO conv/compression, ~1,007M) ---
+    sm1b_fac, mlp1b_fac = make_backbone_blocks(17, hidden_size=2048, intermediate_size=6144, num_heads=16)
+    m_1b_bpe_fac = {
+        "model_type": "learned_tokenizer",
+        "vocab_size": 100352,
+        "d_local": 768,
+        "hidden_size": 2048,
+        "num_layers": 17,
+        "max_position_embeddings": 4096,
+        "normalization_function": "rmsnorm",
+        "layer_norm_epsilon": 1.0e-5,
+        "position_embedding_type": "rope",
+        "rope_dim": 128,
+        "initializer_range": 0.02,
+        "init_method": "normal",
+        "tie_word_embeddings": True,
+        "bos_token_id": 100257,
+        "eos_token_id": 100257,
+        "pad_token_id": 100256,
+        "strides": [1],
+        "block_type": "conv",
+        "enc_pre_layers": 0,
+        "dec_post_layers": 0,
+        "bytes_per_token": BPT_CL100K_CMIX,
+        "sequence_mixer_blocks": sm1b_fac,
+        "mlp_blocks": mlp1b_fac,
+    }
+    ds_1b_fac = native_megatron_ds("lt_1B_bpe_cl100k_factorized_16B", seq_len=4096)
+    ds_1b_fac["class_args"]["data_cache_path"] = "/proj/dmfexp/nima/.cache/megatron_lt_1B/lt_1B_bpe_cl100k_factorized_16B"
+    write_yaml(
+        OUT_DIR / "lt_1B_bpe_cl100k_factorized_16B.yml",
+        *build_h100_config(
+            name="lt_1B_bpe_cl100k_factorized_16B",
+            comment=(
+                "1B Control A: Factorized cl100k 100k BPE (d_local=768 emb 77.1M + 3.1M proj + 927.0M 17L d=2048 backbone = ~1,007M, ZERO conv/compression).\n"
+                "Accelerated 16x H100 (2 nodes x 8 GPUs): NO block grad-ckpt + DDP (stage=0) + torch.compile.\n"
+                f"16x GPU: mbs=4 x ga=2 x 4096 tok = 524,288 tok/step (2.312 MB/step) x {steps_1b_bpe} steps = 70.57 GB UTF-8 (16.0B cl100k)."
+            ),
+            model_cfg=m_1b_bpe_fac,
+            tokenizer_name=granite_tok,
+            dataset_entry=ds_1b_fac,
+            micro_batch_size=4,
+            grad_accum=2,
+            num_steps=steps_1b_bpe,
+            warmup_steps=1000,
+            decay_steps=max(1000, steps_1b_bpe // 10),
+            lr=6.0e-4,
+            wandb_project=wandb_proj_1b,
+            token_milestones_b=milestones_16b(BPT_CL100K_CMIX, steps_1b_bpe * toks_per_step_1b_bpe / 1e9),
+            gradient_checkpointing_method=None,
+            kernels=xma_kernels,
+            save_root=save_root_1b,
+            eval_interval=1500,
+        ),
+    )
+
+    # --- 1B Contender #2 (Speed + 2.00x KV): cl100k BPE s=2 Flash-GQA Cross-Attention (16L d=2048 + 4L XA, d_local=512, 997.8M) ---
+    sm1b_bpe_s2, mlp1b_bpe_s2 = make_backbone_blocks(16, hidden_size=2048, intermediate_size=6144, num_heads=16)
+    m_1b_bpe_s2_xa = {
+        "model_type": "learned_tokenizer",
+        "vocab_size": 100352,
+        "d_local": 512,
+        "hidden_size": 2048,
+        "num_layers": 16,
+        "max_position_embeddings": 4096,
+        "normalization_function": "rmsnorm",
+        "layer_norm_epsilon": 1.0e-5,
+        "position_embedding_type": "rope",
+        "rope_dim": 128,
+        "initializer_range": 0.02,
+        "init_method": "normal",
+        "tie_word_embeddings": True,
+        "bos_token_id": 100257,
+        "eos_token_id": 100257,
+        "pad_token_id": 100256,
+        "strides": [2],
+        "stage_kernels": [4],
+        "stage_dims": [512, 2048],
+        "block_type": "hybrid",
+        "enc_pre_layers": 2,
+        "stage_post_layers": 1,
+        "dec_post_layers": 4,
+        "res_kernel_size": 5,
+        "local_n_heads": 8,
+        "local_window_size": 64,
+        "use_conv_stride": True,
+        "direct_input_concat": True,
+        "use_unet_skips": True,
+        "use_global_cross_attn": True,
+        "bytes_per_token": BPT_CL100K_CMIX,
+        "sequence_mixer_blocks": sm1b_bpe_s2,
+        "mlp_blocks": mlp1b_bpe_s2,
+    }
+    toks_per_step_1b_bpe_s2 = n_gpus_1b * 2 * 2 * 8192  # 524,288 tok/step (same 6.6 GB logits as mbs=4x4096!)
+    steps_1b_bpe_s2 = int(round(target_bytes_16b / (toks_per_step_1b_bpe_s2 * BPT_CL100K_CMIX)))  # 30,518
+    ds_1b_bpe_s2 = native_megatron_ds("lt_1B_bpe_cl100k_s2_crossattn_16B", seq_len=8192)
+    ds_1b_bpe_s2["class_args"]["data_cache_path"] = "/proj/dmfexp/nima/.cache/megatron_lt_1B/lt_1B_bpe_cl100k_s2_crossattn_16B"
+    write_yaml(
+        OUT_DIR / "lt_1B_bpe_cl100k_s2_crossattn_16B.yml",
+        *build_h100_config(
+            name="lt_1B_bpe_cl100k_s2_crossattn_16B",
+            comment=(
+                "1B Speed + 2.00x KV Hero: cl100k BPE s=2 Flash-GQA Cross-Attention (d_local=512 emb 51.4M + 73.9M enc/4L XA + 872.5M 16L d=2048 backbone = 997.8M).\n"
+                "Accelerated 16x H100 (2 nodes x 8 GPUs): NO block grad-ckpt + DDP (stage=0) + torch.compile.\n"
+                f"16x GPU: mbs=2 x ga=2 x 8192 tok = 524,288 tok/step (2.312 MB/step) x {steps_1b_bpe_s2} steps = 70.57 GB UTF-8 (16.0B cl100k)."
+            ),
+            model_cfg=m_1b_bpe_s2_xa,
+            tokenizer_name=granite_tok,
+            dataset_entry=ds_1b_bpe_s2,
+            micro_batch_size=2,
+            grad_accum=2,
+            num_steps=steps_1b_bpe_s2,
+            warmup_steps=1000,
+            decay_steps=max(1000, steps_1b_bpe_s2 // 10),
+            lr=6.0e-4,
+            wandb_project=wandb_proj_1b,
+            token_milestones_b=milestones_16b(BPT_CL100K_CMIX, steps_1b_bpe_s2 * toks_per_step_1b_bpe_s2 / 1e9),
+            gradient_checkpointing_method=None,
+            kernels=xma_kernels,
+            save_root=save_root_1b,
+            eval_interval=1500,
+        ),
+    )
+
+    # --- 1B Contender #3 (Tokenizer-Free V=256 Hero): Pure-Byte s=(2,2)=4 Hybrid U-Net (17L d=2048, d_local=512, 990.8M) ---
+    sm1b_byte, mlp1b_byte = make_backbone_blocks(17, hidden_size=2048, intermediate_size=6144, num_heads=16)
+    m_1b_byte_s4 = {
+        "model_type": "learned_tokenizer",
+        "vocab_size": 256,
+        "d_local": 512,
+        "hidden_size": 2048,
+        "num_layers": 17,
+        "max_position_embeddings": 4096,
+        "normalization_function": "rmsnorm",
+        "layer_norm_epsilon": 1.0e-5,
+        "position_embedding_type": "rope",
+        "rope_dim": 128,
+        "initializer_range": 0.02,
+        "init_method": "normal",
+        "tie_word_embeddings": True,
+        "bos_token_id": 0,
+        "eos_token_id": 0,
+        "pad_token_id": 0,
+        "strides": [2, 2],
+        "stage_kernels": [4, 4],
+        "stage_dims": [512, 512, 2048],
+        "block_type": "hybrid",
+        "enc_pre_layers": 2,
+        "stage_post_layers": 1,
+        "dec_post_layers": 4,
+        "res_kernel_size": 5,
+        "local_n_heads": 8,
+        "local_window_size": 64,
+        "use_conv_stride": True,
+        "direct_input_concat": True,
+        "use_unet_skips": True,
+        "bytes_per_token": BPT_BYTES,
+        "sequence_mixer_blocks": sm1b_byte,
+        "mlp_blocks": mlp1b_byte,
+    }
+    toks_per_step_1b_byte = n_gpus_1b * 4 * 2 * 16384  # 2,097,152 bytes/step (2.10 MB/step)
+    steps_1b_byte = int(round(target_bytes_16b / (toks_per_step_1b_byte * BPT_BYTES)))  # 33,649
+    write_yaml(
+        OUT_DIR / "lt_1B_byte_s4_hybrid_unet_16B.yml",
+        *build_h100_config(
+            name="lt_1B_byte_s4_hybrid_unet_16B",
+            comment=(
+                "1B Tokenizer-Free (V=256) Hero: Pure UTF-8 Byte 2-Stage Hybrid s=(2,2)=4 U-Net (0.13M emb + 63.7M local + 927.0M 17L d=2048 backbone = 990.8M).\n"
+                "Accelerated 16x H100 (2 nodes x 8 GPUs): NO block grad-ckpt + DDP (stage=0) + torch.compile.\n"
+                f"16x GPU: mbs=4 x ga=2 x 16384 bytes = 2,097,152 B/step (2.10 MB/step) x {steps_1b_byte} steps = 70.57 GB UTF-8 (exact byte match to 16.0B cl100k)."
+            ),
+            model_cfg=m_1b_byte_s4,
+            tokenizer_name="tokenizers/utf8_bytes",
+            dataset_entry=retok_ds("bytes", seq_len=16384),
+            micro_batch_size=4,
+            grad_accum=2,
+            num_steps=steps_1b_byte,
+            warmup_steps=1000,
+            decay_steps=max(1000, steps_1b_byte // 10),
+            lr=6.0e-4,
+            wandb_project=wandb_proj_1b,
+            token_milestones_b=milestones_16b(BPT_BYTES, steps_1b_byte * toks_per_step_1b_byte / 1e9),
+            gradient_checkpointing_method=None,
+            kernels=xma_kernels,
+            save_root=save_root_1b,
+            eval_interval=1500,
+        ),
+    )
+
 
 def verify_1b_configs() -> None:
     """Validate TrainingArgs schema, kernel_args, and exact meta-device parameter counts for 1B configs."""
@@ -1556,7 +1745,13 @@ def verify_1b_configs() -> None:
     if str(repo_root) not in sys.path:
         sys.path.insert(0, str(repo_root))
 
-    for fname in ["lt_1B_bpe_cl100k_16B.yml", "lt_1B_compact4k_conv_s1_16B.yml"]:
+    for fname in [
+        "lt_1B_bpe_cl100k_16B.yml",
+        "lt_1B_compact4k_conv_s1_16B.yml",
+        "lt_1B_bpe_cl100k_factorized_16B.yml",
+        "lt_1B_bpe_cl100k_s2_crossattn_16B.yml",
+        "lt_1B_byte_s4_hybrid_unet_16B.yml",
+    ]:
         raw = yaml.safe_load((OUT_DIR / fname).read_text())
         args = TrainingArgs(**raw)
         cfg = AutoConfig.for_model(**raw["model_args"]["pretrained_config"])
