@@ -27,6 +27,9 @@ from .models import (
     RegisterEnergyConfig,
     RegisterEnergyForCausalLM,
     RegisterEnergyModel,
+    UnforgetfulConfig,
+    UnforgetfulForCausalLM,
+    UnforgetfulModel,
 )
 
 
@@ -39,6 +42,7 @@ _CUSTOM_MODEL_REGISTRY = [
     (EnergyConfig, EnergyModel, EnergyForCausalLM),
     (LearnedTokenizerConfig, LearnedTokenizerModel, LearnedTokenizerForCausalLM),
     (RegisterEnergyConfig, RegisterEnergyModel, RegisterEnergyForCausalLM),
+    (UnforgetfulConfig, UnforgetfulModel, UnforgetfulForCausalLM),
 ]
 _CUSTOM_MODEL_TYPES = []
 _CUSTOM_MODEL_CLASSES = []

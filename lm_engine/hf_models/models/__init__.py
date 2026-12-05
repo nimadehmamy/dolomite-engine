@@ -16,3 +16,4 @@ from .energy import EnergyConfig, EnergyForCausalLM, EnergyModel
 from .byte_energy import ByteEnergyConfig, ByteEnergyModel, ByteEnergyPreTrainedModel
 from .learned_tokenizer import LearnedTokenizerConfig, LearnedTokenizerForCausalLM, LearnedTokenizerModel
 from .register_energy import RegisterEnergyConfig, RegisterEnergyForCausalLM, RegisterEnergyModel, RegisterEnergyPreTrainedModel
+from .unforgetful import UnforgetfulConfig, UnforgetfulForCausalLM, UnforgetfulModel, UnforgetfulPreTrainedModel

@@ -139,7 +139,7 @@ def is_compact4k_checkpoint(ckpt_path: str | Path) -> bool:
         cfg = json.loads(p.read_text())
     except Exception:
         return False
-    return cfg.get("model_type") == "learned_tokenizer" and int(cfg.get("vocab_size", 0)) == 4096
+    return cfg.get("model_type") in ("learned_tokenizer", "unforgetful") and int(cfg.get("vocab_size", 0)) == 4096
 
 
 def load_eval_tokenizer(ckpt_path: str | Path, source_tokenizer: str | None = None, **kwargs):
