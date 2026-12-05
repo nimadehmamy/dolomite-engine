@@ -1,0 +1,281 @@
+# 400M 100B Tokenizer-Free (V=256) Champion: Pure UTF-8 Byte 2-Stage Hybrid s=(2,2)=4 U-Net (398.2M: 21L).
+# Accelerated 8x H100 (gc=None, DDP, torch.compile) pure WSD constant plateau -> milestones at 56B, 84B, 100B cl100k-eq.
+# 8x GPU: mbs=8 x ga=2 x 16384 B = 2,097,152 B/step (2.10 MB/step) x 210309 steps = 441.05 GB UTF-8 (100.0B cl100k-eq).
+datasets:
+- class_name: RetokenizedMegatronDataset
+  data_name: Retok_bytes
+  data_sampling_ratio: 1
+  class_args:
+    data_prefix:
+    - 0.35
+    - /proj/dmfexp/datasets-shared/granite-4-cmix-FULL/web-nemotron-cc-hq-p2_0
+    - 0.35
+    - /proj/dmfexp/datasets-shared/granite-4-cmix-FULL/web-nemotron-cc-hq-p2_1
+    - 0.15
+    - /proj/dmfexp/datasets-shared/granite-4-cmix-FULL/megamath-web-pro_0
+    - 0.15
+    - /proj/dmfexp/datasets-shared/granite-4-cmix-FULL/finemath-3plus-rewritten_0
+    source_tokenizer_name: /proj/dmfexp/datasets-shared/granite-4-cmix-FULL/tokenizers/granite-4.0-tiktoken
+    target_mode: bytes
+    split: 99,0.5,0.5
+    sequence_length: 16384
+    eval_steps: 4
+    num_workers: 4
+tokenizer_args:
+  tokenizer_name: tokenizers/utf8_bytes
+model_args:
+  model_class: AutoModelForCausalLM
+  pretrained_config:
+    model_type: learned_tokenizer
+    vocab_size: 256
+    d_local: 512
+    hidden_size: 1024
+    num_layers: 21
+    max_position_embeddings: 4096
+    normalization_function: rmsnorm
+    layer_norm_epsilon: 1.0e-05
+    position_embedding_type: rope
+    rope_dim: 64
+    initializer_range: 0.02
+    init_method: normal
+    tie_word_embeddings: true
+    bos_token_id: 0
+    eos_token_id: 0
+    pad_token_id: 0
+    strides:
+    - 2
+    - 2
+    stage_kernels:
+    - 4
+    - 4
+    stage_dims:
+    - 512
+    - 512
+    - 1024
+    block_type: hybrid
+    enc_pre_layers: 2
+    stage_post_layers: 1
+    dec_post_layers: 4
+    res_kernel_size: 5
+    local_n_heads: 8
+    local_window_size: 64
+    use_conv_stride: true
+    direct_input_concat: true
+    use_unet_skips: true
+    bytes_per_token: 1.0
+    sequence_mixer_blocks:
+    - sequence_mixer_type: softmax_attention
+      num_attention_heads: 16
+      num_key_value_heads: 16
+      add_bias: false
+    - sequence_mixer_type: softmax_attention
+      num_attention_heads: 16
+      num_key_value_heads: 16
+      add_bias: false
+    - sequence_mixer_type: softmax_attention
+      num_attention_heads: 16
+      num_key_value_heads: 16
+      add_bias: false
+    - sequence_mixer_type: softmax_attention
+      num_attention_heads: 16
+      num_key_value_heads: 16
+      add_bias: false
+    - sequence_mixer_type: softmax_attention
+      num_attention_heads: 16
+      num_key_value_heads: 16
+      add_bias: false
+    - sequence_mixer_type: softmax_attention
+      num_attention_heads: 16
+      num_key_value_heads: 16
+      add_bias: false
+    - sequence_mixer_type: softmax_attention
+      num_attention_heads: 16
+      num_key_value_heads: 16
+      add_bias: false
+    - sequence_mixer_type: softmax_attention
+      num_attention_heads: 16
+      num_key_value_heads: 16
+      add_bias: false
+    - sequence_mixer_type: softmax_attention
+      num_attention_heads: 16
+      num_key_value_heads: 16
+      add_bias: false
+    - sequence_mixer_type: softmax_attention
+      num_attention_heads: 16
+      num_key_value_heads: 16
+      add_bias: false
+    - sequence_mixer_type: softmax_attention
+      num_attention_heads: 16
+      num_key_value_heads: 16
+      add_bias: false
+    - sequence_mixer_type: softmax_attention
+      num_attention_heads: 16
+      num_key_value_heads: 16
+      add_bias: false
+    - sequence_mixer_type: softmax_attention
+      num_attention_heads: 16
+      num_key_value_heads: 16
+      add_bias: false
+    - sequence_mixer_type: softmax_attention
+      num_attention_heads: 16
+      num_key_value_heads: 16
+      add_bias: false
+    - sequence_mixer_type: softmax_attention
+      num_attention_heads: 16
+      num_key_value_heads: 16
+      add_bias: false
+    - sequence_mixer_type: softmax_attention
+      num_attention_heads: 16
+      num_key_value_heads: 16
+      add_bias: false
+    - sequence_mixer_type: softmax_attention
+      num_attention_heads: 16
+      num_key_value_heads: 16
+      add_bias: false
+    - sequence_mixer_type: softmax_attention
+      num_attention_heads: 16
+      num_key_value_heads: 16
+      add_bias: false
+    - sequence_mixer_type: softmax_attention
+      num_attention_heads: 16
+      num_key_value_heads: 16
+      add_bias: false
+    - sequence_mixer_type: softmax_attention
+      num_attention_heads: 16
+      num_key_value_heads: 16
+      add_bias: false
+    - sequence_mixer_type: softmax_attention
+      num_attention_heads: 16
+      num_key_value_heads: 16
+      add_bias: false
+    mlp_blocks:
+    - mlp_type: MLP
+      activation_function: swiglu
+      intermediate_size: 4096
+      add_bias: false
+    - mlp_type: MLP
+      activation_function: swiglu
+      intermediate_size: 4096
+      add_bias: false
+    - mlp_type: MLP
+      activation_function: swiglu
+      intermediate_size: 4096
+      add_bias: false
+    - mlp_type: MLP
+      activation_function: swiglu
+      intermediate_size: 4096
+      add_bias: false
+    - mlp_type: MLP
+      activation_function: swiglu
+      intermediate_size: 4096
+      add_bias: false
+    - mlp_type: MLP
+      activation_function: swiglu
+      intermediate_size: 4096
+      add_bias: false
+    - mlp_type: MLP
+      activation_function: swiglu
+      intermediate_size: 4096
+      add_bias: false
+    - mlp_type: MLP
+      activation_function: swiglu
+      intermediate_size: 4096
+      add_bias: false
+    - mlp_type: MLP
+      activation_function: swiglu
+      intermediate_size: 4096
+      add_bias: false
+    - mlp_type: MLP
+      activation_function: swiglu
+      intermediate_size: 4096
+      add_bias: false
+    - mlp_type: MLP
+      activation_function: swiglu
+      intermediate_size: 4096
+      add_bias: false
+    - mlp_type: MLP
+      activation_function: swiglu
+      intermediate_size: 4096
+      add_bias: false
+    - mlp_type: MLP
+      activation_function: swiglu
+      intermediate_size: 4096
+      add_bias: false
+    - mlp_type: MLP
+      activation_function: swiglu
+      intermediate_size: 4096
+      add_bias: false
+    - mlp_type: MLP
+      activation_function: swiglu
+      intermediate_size: 4096
+      add_bias: false
+    - mlp_type: MLP
+      activation_function: swiglu
+      intermediate_size: 4096
+      add_bias: false
+    - mlp_type: MLP
+      activation_function: swiglu
+      intermediate_size: 4096
+      add_bias: false
+    - mlp_type: MLP
+      activation_function: swiglu
+      intermediate_size: 4096
+      add_bias: false
+    - mlp_type: MLP
+      activation_function: swiglu
+      intermediate_size: 4096
+      add_bias: false
+    - mlp_type: MLP
+      activation_function: swiglu
+      intermediate_size: 4096
+      add_bias: false
+    - mlp_type: MLP
+      activation_function: swiglu
+      intermediate_size: 4096
+      add_bias: false
+tuning_args:
+  tuning_method: pretraining
+save_args:
+  save_path: /proj/dmfexp/nima/checkpoints/learned_tokenizer_400M_100B/lt_400M_byte_s4_hybrid_unet_100B
+  save_interval: 1000
+  max_to_keep: 2
+  token_milestones_b:
+  - 246.99
+  - 370.48
+  - 440.9
+load_args:
+  load_path: /proj/dmfexp/nima/checkpoints/learned_tokenizer_400M_100B/lt_400M_byte_s4_hybrid_unet_100B
+logging_args:
+  log_interval: 10
+  experiments_tracker_name: wandb
+  wandb_args:
+    project: learned-tokenizer-400m-100B
+    name: lt_400M_byte_s4_hybrid_unet_100B
+training_parameters:
+  num_training_steps: 210309
+  eval_interval: 4000
+  eval_during_training: true
+  micro_batch_size: 8
+  gradient_accumulation_steps: 2
+  gradient_clipping: 1.0
+optimizer_args:
+  class_name: TorchAdamW
+  class_args:
+    lr: 0.001
+    weight_decay: 0.1
+    betas:
+    - 0.9
+    - 0.95
+    eps: 1.0e-08
+lr_scheduler_args:
+  lr_decay_style: constant
+  lr_decay_factor: 0.1
+  num_warmup_steps: 2000
+  num_constant_steps: 0
+  num_decay_steps: 0
+mixed_precision_args:
+  dtype: bf16
+distributed_args:
+  fsdp_algorithm: 2
+  torch_compile: true
+  stage: 0

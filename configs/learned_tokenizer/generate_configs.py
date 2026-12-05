@@ -59,6 +59,8 @@ def build_h100_config(
     kernels: list[str] | None = None,
     save_root: str = "/proj/dmfexp/nima/checkpoints/learned_tokenizer_32B",
     eval_interval: int = 2000,
+    save_interval: int = 500,
+    lr_decay_style: str = "cosine",
 ) -> tuple[str, dict]:
     if token_milestones_b is None:
         token_milestones_b = [4, 8, 16, 24, 32]
@@ -76,7 +78,7 @@ def build_h100_config(
         },
         "save_args": {
             "save_path": f"{save_root}/{name}",
-            "save_interval": 500,
+            "save_interval": save_interval,
             "max_to_keep": 2,
             "token_milestones_b": token_milestones_b,
         },
@@ -109,11 +111,11 @@ def build_h100_config(
             },
         },
         "lr_scheduler_args": {
-            "lr_decay_style": "cosine",
+            "lr_decay_style": lr_decay_style,
             "lr_decay_factor": 0.1,
             "num_warmup_steps": warmup_steps,
-            "num_constant_steps": max(0, num_steps - warmup_steps - decay_steps),
-            "num_decay_steps": decay_steps,
+            "num_constant_steps": 0 if lr_decay_style == "constant" else max(0, num_steps - warmup_steps - decay_steps),
+            "num_decay_steps": 0 if lr_decay_style == "constant" else decay_steps,
         },
         "mixed_precision_args": {
             "dtype": "bf16",
@@ -1732,9 +1734,410 @@ def main() -> None:
         ),
     )
 
+    # =========================================================================
+    # Accelerated 400M / 100B-Token Extended Overtraining Suite (8x H100 default)
+    # Exact byte-matched 100.0B cl100k-eq budget = 441.05 GB raw UTF-8 text:
+    #   cl100k = 4.4105 B/tok, compact4k = 3.0098 B/tok, bytes = 1.0000 B/tok.
+    # Pure WSD constant plateau (lr=1.0e-3 after 2k warmup) saving permanent
+    # pre-cooldown milestones at 56B, 84B, and 100B cl100k-eq!
+    # Separate parallel WSD cosine cooldown + eval jobs fork off each milestone
+    # (on 1 GPU or 4 GPUs via world-size-agnostic DCP resume) while main training runs!
+    # Accelerated stack: gc=None + high mbs (ga=2) + DDP (stage=0) + torch.compile.
+    # =========================================================================
+    target_bytes_100b = 100.0e9 * BPT_CL100K_CMIX  # 441.05 GB raw UTF-8
+    n_gpus_100b = 8
+    save_root_100b = "/proj/dmfexp/nima/checkpoints/learned_tokenizer_400M_100B"
+    wandb_proj_100b = "learned-tokenizer-400m-100B"
+
+    def milestones_100b(bpt: float, total_toks_b: float) -> list[float]:
+        # Permanent pre-cooldown milestones at exact 56B, 84B, and 100B cl100k-eq
+        ms = [round(m * BPT_CL100K_CMIX / bpt, 2) for m in [56.0, 84.0, 100.0]]
+        ms[-1] = min(ms[-1], round(total_toks_b - 0.15, 2))
+        return ms
+
+    # --- 1) 400M 100B Anchor: Standard cl100k 100k BPE (18L, 404.8M) ---
+    sm100_bpe, mlp100_bpe = make_backbone_blocks(18)
+    m_100b_bpe = {
+        "model_type": "gpt_base",
+        "vocab_size": 100352,
+        "hidden_size": 1024,
+        "num_layers": 18,
+        "max_position_embeddings": 4096,
+        "normalization_function": "rmsnorm",
+        "layer_norm_epsilon": 1.0e-5,
+        "position_embedding_type": "rope",
+        "rope_dim": 64,
+        "initializer_range": 0.02,
+        "init_method": "normal",
+        "tie_word_embeddings": True,
+        "num_iterations": 0,
+        "num_pre_layers": 0,
+        "num_post_layers": 0,
+        "bos_token_id": 100257,
+        "eos_token_id": 100257,
+        "pad_token_id": 100256,
+        "bytes_per_token": BPT_CL100K_CMIX,
+        "sequence_mixer_blocks": sm100_bpe,
+        "mlp_blocks": mlp100_bpe,
+    }
+    tps_100b_bpe = n_gpus_100b * 8 * 2 * 4096  # 524,288 tok/step
+    steps_100b_bpe = int(round(target_bytes_100b / (tps_100b_bpe * BPT_CL100K_CMIX)))  # 190,735
+    ds_100b_bpe = native_megatron_ds("lt_400M_bpe_cl100k_100B", seq_len=4096)
+    ds_100b_bpe["class_args"]["data_cache_path"] = "/proj/dmfexp/nima/.cache/megatron_lt_100B/lt_400M_bpe_cl100k_100B"
+    write_yaml(
+        OUT_DIR / "lt_400M_bpe_cl100k_100B.yml",
+        *build_h100_config(
+            name="lt_400M_bpe_cl100k_100B",
+            comment=(
+                "400M 100B Anchor: Standard Dense cl100k 100k BPE (404.8M: 102.8M emb + 302.0M 18L backbone).\n"
+                "Accelerated 8x H100 (gc=None, DDP, torch.compile) pure WSD constant plateau -> milestones at 56B, 84B, 100B for parallel cooldown+eval.\n"
+                f"8x GPU: mbs=8 x ga=2 x 4096 tok = 524,288 tok/step (2.312 MB/step) x {steps_100b_bpe} steps = 441.05 GB UTF-8 (100.0B cl100k)."
+            ),
+            model_cfg=m_100b_bpe,
+            tokenizer_name=granite_tok,
+            dataset_entry=ds_100b_bpe,
+            micro_batch_size=8,
+            grad_accum=2,
+            num_steps=steps_100b_bpe,
+            warmup_steps=2000,
+            decay_steps=0,
+            lr=1.0e-3,
+            wandb_project=wandb_proj_100b,
+            token_milestones_b=milestones_100b(BPT_CL100K_CMIX, steps_100b_bpe * tps_100b_bpe / 1e9),
+            gradient_checkpointing_method=None,
+            kernels=None,
+            save_root=save_root_100b,
+            eval_interval=4000,
+            save_interval=1000,
+            lr_decay_style="constant",
+        ),
+    )
+
+    # --- 2) 400M 100B Control A: Factorized cl100k 100k BPE (21L, d_loc=512, 404.8M, NO conv) ---
+    sm100_fac, mlp100_fac = make_backbone_blocks(21)
+    m_100b_fac = {
+        "model_type": "learned_tokenizer",
+        "vocab_size": 100352,
+        "d_local": 512,
+        "hidden_size": 1024,
+        "num_layers": 21,
+        "max_position_embeddings": 4096,
+        "normalization_function": "rmsnorm",
+        "layer_norm_epsilon": 1.0e-5,
+        "position_embedding_type": "rope",
+        "rope_dim": 64,
+        "initializer_range": 0.02,
+        "init_method": "normal",
+        "tie_word_embeddings": True,
+        "bos_token_id": 100257,
+        "eos_token_id": 100257,
+        "pad_token_id": 100256,
+        "strides": [1],
+        "block_type": "conv",
+        "enc_pre_layers": 0,
+        "dec_post_layers": 0,
+        "bytes_per_token": BPT_CL100K_CMIX,
+        "sequence_mixer_blocks": sm100_fac,
+        "mlp_blocks": mlp100_fac,
+    }
+    ds_100b_fac = native_megatron_ds("lt_400M_bpe_cl100k_factorized_100B", seq_len=4096)
+    ds_100b_fac["class_args"]["data_cache_path"] = "/proj/dmfexp/nima/.cache/megatron_lt_100B/lt_400M_bpe_cl100k_factorized_100B"
+    write_yaml(
+        OUT_DIR / "lt_400M_bpe_cl100k_factorized_100B.yml",
+        *build_h100_config(
+            name="lt_400M_bpe_cl100k_factorized_100B",
+            comment=(
+                "400M 100B Control A: Factorized cl100k 100k BPE (404.8M: 51.4M d_loc=512 emb + 352.4M 21L backbone, ZERO conv).\n"
+                "Accelerated 8x H100 (gc=None, DDP, torch.compile) pure WSD constant plateau -> milestones at 56B, 84B, 100B for parallel cooldown+eval.\n"
+                f"8x GPU: mbs=8 x ga=2 x 4096 tok = 524,288 tok/step (2.312 MB/step) x {steps_100b_bpe} steps = 441.05 GB UTF-8 (100.0B cl100k)."
+            ),
+            model_cfg=m_100b_fac,
+            tokenizer_name=granite_tok,
+            dataset_entry=ds_100b_fac,
+            micro_batch_size=8,
+            grad_accum=2,
+            num_steps=steps_100b_bpe,
+            warmup_steps=2000,
+            decay_steps=0,
+            lr=1.0e-3,
+            wandb_project=wandb_proj_100b,
+            token_milestones_b=milestones_100b(BPT_CL100K_CMIX, steps_100b_bpe * tps_100b_bpe / 1e9),
+            gradient_checkpointing_method=None,
+            kernels=None,
+            save_root=save_root_100b,
+            eval_interval=4000,
+            save_interval=1000,
+            lr_decay_style="constant",
+        ),
+    )
+
+    # --- 3) 400M 100B Quality Champion: Compact-4k Pure Causal Conv1D s=1 (23L, 393.8M) ---
+    sm100_c4k, mlp100_c4k = make_backbone_blocks(23)
+    m_100b_c4k = {
+        "model_type": "learned_tokenizer",
+        "vocab_size": 4096,
+        "d_local": 512,
+        "hidden_size": 1024,
+        "num_layers": 23,
+        "max_position_embeddings": 4096,
+        "normalization_function": "rmsnorm",
+        "layer_norm_epsilon": 1.0e-5,
+        "position_embedding_type": "rope",
+        "rope_dim": 64,
+        "initializer_range": 0.02,
+        "init_method": "normal",
+        "tie_word_embeddings": True,
+        "bos_token_id": 4095,
+        "eos_token_id": 4095,
+        "pad_token_id": 4095,
+        "strides": [1],
+        "block_type": "conv",
+        "enc_pre_layers": 2,
+        "dec_post_layers": 1,
+        "res_kernel_size": 5,
+        "bytes_per_token": BPT_C4K_CMIX,
+        "sequence_mixer_blocks": sm100_c4k,
+        "mlp_blocks": mlp100_c4k,
+    }
+    tps_100b_c4k = n_gpus_100b * 12 * 2 * 4096  # 786,432 pcs/step (2.367 MB/step)
+    steps_100b_c4k = int(round(target_bytes_100b / (tps_100b_c4k * BPT_C4K_CMIX)))  # 186,331
+    write_yaml(
+        OUT_DIR / "lt_400M_compact4k_conv_s1_100B.yml",
+        *build_h100_config(
+            name="lt_400M_compact4k_conv_s1_100B",
+            comment=(
+                "400M 100B Quality Champion: Compact-4k Pure Causal Conv1D k=5, s=1 (393.8M: 2.1M emb + 5.8M conv + 385.9M 23L backbone).\n"
+                "Accelerated 8x H100 (gc=None, DDP, torch.compile) pure WSD constant plateau -> milestones at 56B, 84B, 100B cl100k-eq.\n"
+                f"8x GPU: mbs=12 x ga=2 x 4096 pcs = 786,432 pcs/step (2.367 MB/step) x {steps_100b_c4k} steps = 441.05 GB UTF-8 (100.0B cl100k-eq)."
+            ),
+            model_cfg=m_100b_c4k,
+            tokenizer_name="tokenizers/compact4k",
+            dataset_entry=retok_ds("compact4k", seq_len=4096, c4k_json="tokenizers/compact4k/compact4k_vocab.json"),
+            micro_batch_size=12,
+            grad_accum=2,
+            num_steps=steps_100b_c4k,
+            warmup_steps=2000,
+            decay_steps=0,
+            lr=1.0e-3,
+            wandb_project=wandb_proj_100b,
+            token_milestones_b=milestones_100b(BPT_C4K_CMIX, steps_100b_c4k * tps_100b_c4k / 1e9),
+            gradient_checkpointing_method=None,
+            kernels=None,
+            save_root=save_root_100b,
+            eval_interval=4000,
+            save_interval=1000,
+            lr_decay_style="constant",
+        ),
+    )
+
+    # --- 4) 400M 100B Speed + 2.00x KV Champion: cl100k BPE s=2 Flash-GQA Cross-Attention (18L+4XA, 396.9M) ---
+    sm100_s2, mlp100_s2 = make_backbone_blocks(18)
+    m_100b_bpe_s2_xa = {
+        "model_type": "learned_tokenizer",
+        "vocab_size": 100352,
+        "d_local": 512,
+        "hidden_size": 1024,
+        "num_layers": 18,
+        "max_position_embeddings": 4096,
+        "normalization_function": "rmsnorm",
+        "layer_norm_epsilon": 1.0e-5,
+        "position_embedding_type": "rope",
+        "rope_dim": 64,
+        "initializer_range": 0.02,
+        "init_method": "normal",
+        "tie_word_embeddings": True,
+        "bos_token_id": 100257,
+        "eos_token_id": 100257,
+        "pad_token_id": 100256,
+        "strides": [2],
+        "stage_kernels": [4],
+        "stage_dims": [512, 1024],
+        "block_type": "hybrid",
+        "enc_pre_layers": 2,
+        "stage_post_layers": 1,
+        "dec_post_layers": 4,
+        "res_kernel_size": 5,
+        "local_n_heads": 8,
+        "local_window_size": 64,
+        "use_conv_stride": True,
+        "direct_input_concat": True,
+        "use_unet_skips": True,
+        "use_global_cross_attn": True,
+        "bytes_per_token": BPT_CL100K_CMIX,
+        "sequence_mixer_blocks": sm100_s2,
+        "mlp_blocks": mlp100_s2,
+    }
+    tps_100b_s2 = n_gpus_100b * 4 * 2 * 8192  # 524,288 tok/step
+    steps_100b_s2 = int(round(target_bytes_100b / (tps_100b_s2 * BPT_CL100K_CMIX)))  # 190,735
+    ds_100b_s2 = native_megatron_ds("lt_400M_bpe_cl100k_s2_crossattn_100B", seq_len=8192)
+    ds_100b_s2["class_args"]["data_cache_path"] = "/proj/dmfexp/nima/.cache/megatron_lt_100B/lt_400M_bpe_cl100k_s2_crossattn_100B"
+    write_yaml(
+        OUT_DIR / "lt_400M_bpe_cl100k_s2_crossattn_100B.yml",
+        *build_h100_config(
+            name="lt_400M_bpe_cl100k_s2_crossattn_100B",
+            comment=(
+                "400M 100B Speed + 2.00x KV Champion: cl100k BPE s=2 Flash-GQA Cross-Attention (396.9M: 18L+4XA).\n"
+                "Accelerated 8x H100 (gc=None, DDP, torch.compile) pure WSD constant plateau -> milestones at 56B, 84B, 100B (tests 50B latent steps = 165 tok/bb-param!).\n"
+                f"8x GPU: mbs=4 x ga=2 x 8192 tok = 524,288 tok/step (2.312 MB/step) x {steps_100b_s2} steps = 441.05 GB UTF-8 (100.0B cl100k)."
+            ),
+            model_cfg=m_100b_bpe_s2_xa,
+            tokenizer_name=granite_tok,
+            dataset_entry=ds_100b_s2,
+            micro_batch_size=4,
+            grad_accum=2,
+            num_steps=steps_100b_s2,
+            warmup_steps=2000,
+            decay_steps=0,
+            lr=1.0e-3,
+            wandb_project=wandb_proj_100b,
+            token_milestones_b=milestones_100b(BPT_CL100K_CMIX, steps_100b_s2 * tps_100b_s2 / 1e9),
+            gradient_checkpointing_method=None,
+            kernels=None,
+            save_root=save_root_100b,
+            eval_interval=4000,
+            save_interval=1000,
+            lr_decay_style="constant",
+        ),
+    )
+
+    # --- 5) 400M 100B Tokenizer-Free V=256 Champion: Pure-Byte s=(2,2)=4 Hybrid U-Net (21L, 398.2M) ---
+    sm100_b4, mlp100_b4 = make_backbone_blocks(21)
+    m_100b_byte_s4 = {
+        "model_type": "learned_tokenizer",
+        "vocab_size": 256,
+        "d_local": 512,
+        "hidden_size": 1024,
+        "num_layers": 21,
+        "max_position_embeddings": 4096,
+        "normalization_function": "rmsnorm",
+        "layer_norm_epsilon": 1.0e-5,
+        "position_embedding_type": "rope",
+        "rope_dim": 64,
+        "initializer_range": 0.02,
+        "init_method": "normal",
+        "tie_word_embeddings": True,
+        "bos_token_id": 0,
+        "eos_token_id": 0,
+        "pad_token_id": 0,
+        "strides": [2, 2],
+        "stage_kernels": [4, 4],
+        "stage_dims": [512, 512, 1024],
+        "block_type": "hybrid",
+        "enc_pre_layers": 2,
+        "stage_post_layers": 1,
+        "dec_post_layers": 4,
+        "res_kernel_size": 5,
+        "local_n_heads": 8,
+        "local_window_size": 64,
+        "use_conv_stride": True,
+        "direct_input_concat": True,
+        "use_unet_skips": True,
+        "bytes_per_token": BPT_BYTES,
+        "sequence_mixer_blocks": sm100_b4,
+        "mlp_blocks": mlp100_b4,
+    }
+    tps_100b_byte = n_gpus_100b * 8 * 2 * 16384  # 2,097,152 B/step (2.10 MB/step)
+    steps_100b_byte = int(round(target_bytes_100b / (tps_100b_byte * BPT_BYTES)))  # 210,309
+    write_yaml(
+        OUT_DIR / "lt_400M_byte_s4_hybrid_unet_100B.yml",
+        *build_h100_config(
+            name="lt_400M_byte_s4_hybrid_unet_100B",
+            comment=(
+                "400M 100B Tokenizer-Free (V=256) Champion: Pure UTF-8 Byte 2-Stage Hybrid s=(2,2)=4 U-Net (398.2M: 21L).\n"
+                "Accelerated 8x H100 (gc=None, DDP, torch.compile) pure WSD constant plateau -> milestones at 56B, 84B, 100B cl100k-eq.\n"
+                f"8x GPU: mbs=8 x ga=2 x 16384 B = 2,097,152 B/step (2.10 MB/step) x {steps_100b_byte} steps = 441.05 GB UTF-8 (100.0B cl100k-eq)."
+            ),
+            model_cfg=m_100b_byte_s4,
+            tokenizer_name="tokenizers/utf8_bytes",
+            dataset_entry=retok_ds("bytes", seq_len=16384),
+            micro_batch_size=8,
+            grad_accum=2,
+            num_steps=steps_100b_byte,
+            warmup_steps=2000,
+            decay_steps=0,
+            lr=1.0e-3,
+            wandb_project=wandb_proj_100b,
+            token_milestones_b=milestones_100b(BPT_BYTES, steps_100b_byte * tps_100b_byte / 1e9),
+            gradient_checkpointing_method=None,
+            kernels=None,
+            save_root=save_root_100b,
+            eval_interval=4000,
+            save_interval=1000,
+            lr_decay_style="constant",
+        ),
+    )
+
+    # --- 6) 400M 100B Ultra-Compressed Byte Champion: Pure-Byte s=(2,2,2)=8 Cross-Attention (20L+4XA, 396.0M, 1.81x KV) ---
+    sm100_b8, mlp100_b8 = make_backbone_blocks(20)
+    m_100b_byte_s8 = {
+        "model_type": "learned_tokenizer",
+        "vocab_size": 256,
+        "d_local": 512,
+        "hidden_size": 1024,
+        "num_layers": 20,
+        "max_position_embeddings": 4096,
+        "normalization_function": "rmsnorm",
+        "layer_norm_epsilon": 1.0e-5,
+        "position_embedding_type": "rope",
+        "rope_dim": 64,
+        "initializer_range": 0.02,
+        "init_method": "normal",
+        "tie_word_embeddings": True,
+        "bos_token_id": 0,
+        "eos_token_id": 0,
+        "pad_token_id": 0,
+        "strides": [2, 2, 2],
+        "stage_kernels": [4, 4, 4],
+        "stage_dims": [512, 512, 512, 1024],
+        "block_type": "hybrid",
+        "enc_pre_layers": 2,
+        "stage_post_layers": 1,
+        "dec_post_layers": 4,
+        "res_kernel_size": 5,
+        "local_n_heads": 8,
+        "local_window_size": 64,
+        "use_conv_stride": True,
+        "direct_input_concat": True,
+        "use_unet_skips": True,
+        "use_global_cross_attn": True,
+        "bytes_per_token": BPT_BYTES,
+        "sequence_mixer_blocks": sm100_b8,
+        "mlp_blocks": mlp100_b8,
+    }
+    tps_100b_b8 = n_gpus_100b * 4 * 2 * 32768  # 2,097,152 B/step (2.10 MB/step)
+    steps_100b_b8 = int(round(target_bytes_100b / (tps_100b_b8 * BPT_BYTES)))  # 210,309
+    write_yaml(
+        OUT_DIR / "lt_400M_byte_s8_crossattn_100B.yml",
+        *build_h100_config(
+            name="lt_400M_byte_s8_crossattn_100B",
+            comment=(
+                "400M 100B Ultra-Compressed Pure-Byte (V=256) Champion: Byte s=(2,2,2)=8 Flash-GQA Cross-Attention (396.0M: 20L+4XA, 1.81x KV).\n"
+                "Accelerated 8x H100 (gc=None, DDP, torch.compile) pure WSD constant plateau -> milestones at 56B, 84B, 100B cl100k-eq.\n"
+                f"8x GPU: mbs=4 x ga=2 x 32768 B = 2,097,152 B/step (2.10 MB/step) x {steps_100b_b8} steps = 441.05 GB UTF-8 (100.0B cl100k-eq)."
+            ),
+            model_cfg=m_100b_byte_s8,
+            tokenizer_name="tokenizers/utf8_bytes",
+            dataset_entry=retok_ds("bytes", seq_len=32768),
+            micro_batch_size=4,
+            grad_accum=2,
+            num_steps=steps_100b_b8,
+            warmup_steps=2000,
+            decay_steps=0,
+            lr=1.0e-3,
+            wandb_project=wandb_proj_100b,
+            token_milestones_b=milestones_100b(BPT_BYTES, steps_100b_b8 * tps_100b_b8 / 1e9),
+            gradient_checkpointing_method=None,
+            kernels=None,
+            save_root=save_root_100b,
+            eval_interval=4000,
+            save_interval=1000,
+            lr_decay_style="constant",
+        ),
+    )
+
 
 def verify_1b_configs() -> None:
-    """Validate TrainingArgs schema, kernel_args, and exact meta-device parameter counts for 1B configs."""
+    """Validate TrainingArgs schema, kernel_args, and exact meta-device parameter counts for 1B & 100B configs."""
     import sys
     import torch
     from transformers import AutoConfig, AutoModelForCausalLM
@@ -1751,6 +2154,12 @@ def verify_1b_configs() -> None:
         "lt_1B_bpe_cl100k_factorized_16B.yml",
         "lt_1B_bpe_cl100k_s2_crossattn_16B.yml",
         "lt_1B_byte_s4_hybrid_unet_16B.yml",
+        "lt_400M_bpe_cl100k_100B.yml",
+        "lt_400M_bpe_cl100k_factorized_100B.yml",
+        "lt_400M_compact4k_conv_s1_100B.yml",
+        "lt_400M_bpe_cl100k_s2_crossattn_100B.yml",
+        "lt_400M_byte_s4_hybrid_unet_100B.yml",
+        "lt_400M_byte_s8_crossattn_100B.yml",
     ]:
         raw = yaml.safe_load((OUT_DIR / fname).read_text())
         args = TrainingArgs(**raw)

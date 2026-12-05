@@ -273,6 +273,19 @@ def _preserve_token_milestones(args: TrainingArgs, iteration: int) -> None:
                 f"token milestone {float(m):g}B preserved: step {iteration} "
                 f"({actual / 1e9:.2f}B actual) hard-linked to {os.path.basename(dst)}",
             )
+            hook_cmd = os.environ.get("LT_ON_MILESTONE_CMD", "").strip()
+            if hook_cmd:
+                try:
+                    import shlex
+                    import subprocess
+
+                    hook_log = os.path.join(mdir, f"hook_tok{float(m):g}B_step{iteration}.log")
+                    cmd_argv = shlex.split(hook_cmd) + [dst, str(iteration), f"{float(m):g}"]
+                    with open(hook_log, "a") as lf:
+                        subprocess.Popen(cmd_argv, stdout=lf, stderr=lf, start_new_session=True)
+                    log_rank_0(logging.INFO, f"milestone hook launched: {' '.join(cmd_argv)} (log={hook_log})")
+                except Exception as he:
+                    log_rank_0(logging.WARN, f"milestone hook failed (non-fatal): {he}")
         except Exception as e:  # never let bookkeeping kill a training run
             log_rank_0(logging.WARN, f"could not preserve {float(m):g}B milestone at {iteration}: {e}")
 
