@@ -250,6 +250,18 @@ def is_wandb_available() -> bool:
 
 
 try:
+    import clearml
+
+    _IS_CLEARML_AVAILABLE = True
+except ImportError:
+    _IS_CLEARML_AVAILABLE = False
+
+
+def is_clearml_available() -> bool:
+    return _IS_CLEARML_AVAILABLE
+
+
+try:
     import zstandard
 
     _IS_ZSTANDARD_AVAILABLE = True

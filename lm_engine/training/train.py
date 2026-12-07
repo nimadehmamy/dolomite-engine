@@ -807,7 +807,7 @@ def main(args_class: type[DistillationArgs | TrainingArgs] = TrainingArgs) -> No
         )
 
     experiments_tracker = ExperimentsTracker(
-        wandb_args=args.logging_args.wandb_args, checkpoint_metadata=experiments_tracker_state_dict
+        wandb_args=args.logging_args.wandb_args, clearml_args=args.logging_args.clearml_args, checkpoint_metadata=experiments_tracker_state_dict
     )
 
     # track all hyperparams in args

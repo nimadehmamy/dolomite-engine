@@ -379,6 +379,15 @@ class WandBArgs(BaseArgs):
         _check_not_None([(self.project, "project")])
 
 
+class ClearMLArgs(BaseArgs):
+    # clearml project name (experiment logs are grouped here)
+    project: str = None
+    # clearml task/experiment name; None lets clearml auto-generate
+    name: str | None = None
+    # clearml tags
+    tags: list[str] | None = None
+
+
 class LoggingArgs(BaseArgs):
     # logging level
     logging_level: str = "INFO"
@@ -386,6 +395,8 @@ class LoggingArgs(BaseArgs):
     log_interval: int = 10
     # wandb args
     wandb_args: WandBArgs | None = None
+    # clearml args
+    clearml_args: ClearMLArgs | None = None
     # whether to use colored logs
     use_colored_logs: bool = False
     # torch profiler trace path, specifying a path will enable the torch profiler
