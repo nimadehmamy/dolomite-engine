@@ -25,6 +25,7 @@ from ...utils import (
     is_torch_xla_available,
     is_torchao_available,
     is_triton_available,
+    is_clearml_available,
     is_wandb_available,
     is_zstandard_available,
 )
