@@ -1651,6 +1651,7 @@ class TieredSamplingDataset(_WrapperDataset):
         weights,
         weights_shm=None,
         max_lookahead=64,
+        buffer_cap=512,
     ):
         super().__init__(dataset)
         self.datapath = datapath
@@ -1670,6 +1671,8 @@ class TieredSamplingDataset(_WrapperDataset):
             )
         self.tokens_seen = [0] * self.num_arms
         self.max_lookahead = int(max_lookahead)
+        self.buffer_cap = int(buffer_cap)
+        self._dropped = 0
         self._starve_fallback = 0
         self.corpus_data = []
         self.state_params = ["tokens_seen"]
@@ -1725,7 +1728,17 @@ class TieredSamplingDataset(_WrapperDataset):
             pulls = 0
             while len(buffers[c][t]) == 0 and pulls < self.max_lookahead:
                 doc = pull_doc(c)
-                buffers[c][self._tier_of(c, len(doc))].append(doc)
+                tt = self._tier_of(c, len(doc))
+                if len(buffers[c][tt]) < self.buffer_cap:
+                    buffers[c][tt].append(doc)
+                else:
+                    self._dropped += 1
+                    if self._dropped % 100000 == 1:
+                        log_rank_0(
+                            logging.INFO,
+                            f"ZPD+LP tiered: buffer_cap={self.buffer_cap} hit; dropped #{self._dropped} "
+                            f"(corpus_idx={c} tier={tt}) -- bounds memory, doc re-drawn later",
+                        )
                 pulls += 1
 
             if len(buffers[c][t]) == 0:
@@ -1815,13 +1828,15 @@ def build_tiered_experimental_data_loader(cfg, tokenizer: TOKENIZER_TYPE, cutoff
         num_tiers=num_tiers,
         weights=arm_w,
         weights_shm=weights_shm,
+        buffer_cap=int(os.environ.get('LME_TIER_BUFFER_CAP', '512')),
     )
     data = BufferDataset(
         data,
         cfg.seq_len + 1,
         pack_hard=True,
     )
-    data = PreloadBufferDataset(data, 10000)
+    _preload = int(os.environ.get('LME_PRELOAD_BUFFER', '10000'))  # tunable to fit num_workers>0 on COS
+    data = PreloadBufferDataset(data, _preload)
     data = PreprocessDataset(data, causal_lm)
     if cfg.enable_checkpoint and not cfg.checkpoint_model_weights_only:
         data = CheckpointDataset(
