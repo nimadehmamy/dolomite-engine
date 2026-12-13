@@ -268,6 +268,7 @@ experiments/auto-curriculum/
 ├── configs/
 │   ├── ac_350M_bpe_cl100k_clustered64_proxy_zpd.yml              # 350M cl100k BPE + 64-Cluster Proxy ZPD+LP (siloed macro budgets)
 │   ├── ac_350M_bpe_cl100k_clustered64_crosstalk.yml              # 350M cl100k BPE + 64-Cluster Proxy + 2-Level Task Cross-Talk
+│   ├── ac_350M_bpe_cl100k_cos_clustered64_crosstalk.yml          # 350M cl100k BPE on COS-streaming strata (FSDPDataset) + 64-Cluster + Cross-Talk
 │   └── ac_350M_compact4k_conv_s1_clustered64_proxy_zpd.yml       # 350M Compact-4k Conv + 64-Cluster Proxy ZPD+LP (32B WSD)
 ├── scripts/
 │   ├── build_64cluster_index.py                                  # Offline 64-cluster + proxy floor calibration CLI
@@ -330,7 +331,24 @@ torchrun --standalone --nnodes=1 --nproc_per_node=8 \
     --proxy-eval-mode online_paired_probe
 ```
 
-#### Step C: Run the CPU Test Suite
+#### Step C: COS-Streaming `strata` (`FSDPDataset` / `IBMDataset` + `LME_COS_STREAM=1`)
+Both the standalone `clustered_proxy_zpd` package **and** native `lm_engine.training.train` support on-the-fly IBM Cloud Object Storage (`COS`) Parquet streaming (`LME_COS_STREAM=1` + `meta/counts.csv`, `0` shard files on the PVC) via read-time CPU hashed routing (`SemanticClusterSamplingDataset` in `lm_engine/training/data/ibm.py`, `~5 us/doc`, fork-safe across `num_workers>0`):
+```bash
+# 1) Build the 64-cluster + proxy-floor index directly from a COS strata YAML config (sequential shard reads):
+LME_COS_STREAM=1 python experiments/auto-curriculum/scripts/build_64cluster_index.py \
+    --config experiments/auto-curriculum/configs/ac_350M_bpe_cl100k_cos_clustered64_crosstalk.yml \
+    --output-dir /mnt/pvc/indices/granite_cmix_64cluster_proxy
+
+# 2a) Launch via standalone full `nats/byte` controller (also auto-builds index on Rank 0 if missing):
+LME_COS_STREAM=1 torchrun --nnodes=$NNODES --nproc_per_node=8 \
+    experiments/auto-curriculum/train_clustered_proxy_zpd.py \
+    --config experiments/auto-curriculum/configs/ac_350M_bpe_cl100k_cos_clustered64_crosstalk.yml
+
+# 2b) OR launch via native `lm_engine.training.train` by setting `zpd_lp_args.enabled: true`
+#     and `zpd_lp_args.cluster_index_dir: /mnt/pvc/indices/granite_cmix_64cluster_proxy` (0 GPU proxy cost).
+```
+
+#### Step D: Run the CPU Test Suite
 ```bash
 PYTHONPATH=$PWD pytest experiments/auto-curriculum/tests/test_clustered_proxy_zpd.py -v
 ```

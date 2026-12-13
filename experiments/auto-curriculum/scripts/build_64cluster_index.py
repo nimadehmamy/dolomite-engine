@@ -35,6 +35,7 @@ from lm_engine.training.utils import load_yaml  # noqa: E402
 
 from clustered_proxy_zpd import (  # noqa: E402
     DEFAULT_BGE_MODEL_NAME,
+    build_clustered_cos_ibm_index,
     build_clustered_megatron_index,
     build_proxy_scorer,
 )
@@ -85,16 +86,24 @@ def main() -> None:
 
     cfg_yaml: dict[str, Any] = load_yaml(args.config) if args.config else {}
     cp_block: dict[str, Any] = dict(cfg_yaml.get("clustered_proxy_zpd_args") or {})
+    ds_class_name = (
+        str(cfg_yaml["datasets"][0].get("class_name", ""))
+        if cfg_yaml.get("datasets")
+        else ""
+    )
+    is_cos_ibm = args.data_path is None and ds_class_name in ("FSDPDataset", "IBMDataset")
 
-    if args.data_path is not None:
-        blend_raw: Any = args.data_path
-    elif cfg_yaml.get("datasets"):
-        c_args = cfg_yaml["datasets"][0].get("class_args", {})
-        blend_raw = c_args.get("data_prefix") or c_args.get("data_path") or c_args.get("train_data_path")
-    else:
-        raise ValueError("Provide either `--config <yaml>` or `--data-path ...`")
-
-    prefixes, shard_weights = _parse_megatron_blend(blend_raw)
+    prefixes: List[str] = []
+    shard_weights: List[float] = []
+    if not is_cos_ibm:
+        if args.data_path is not None:
+            blend_raw: Any = args.data_path
+        elif cfg_yaml.get("datasets"):
+            c_args = cfg_yaml["datasets"][0].get("class_args", {})
+            blend_raw = c_args.get("data_prefix") or c_args.get("data_path") or c_args.get("train_data_path")
+        else:
+            raise ValueError("Provide either `--config <yaml>` or `--data-path ...`")
+        prefixes, shard_weights = _parse_megatron_blend(blend_raw)
 
     src_tok = args.source_tokenizer
     if not src_tok and cfg_yaml.get("datasets"):
@@ -129,24 +138,42 @@ def main() -> None:
         scorer_fn = lambda docs: scorer.score_texts(docs).to_dict()
 
     max_routed = None if args.max_routed_docs_per_shard <= 0 else int(args.max_routed_docs_per_shard)
-    meta = build_clustered_megatron_index(
-        prefixes=prefixes,
-        shard_weights=shard_weights,
-        source_tokenizer_name=src_tok,
-        output_dir=args.output_dir,
-        total_clusters=total_clusters,
-        clusters_per_shard=clusters_per_shard,
-        macro_groups_per_shard=cp_block.get("macro_groups_per_shard"),
-        sample_docs_per_cluster=args.sample_docs_per_cluster,
-        proxy_docs_per_cluster=args.proxy_docs_per_cluster,
-        max_routed_docs_per_shard=max_routed,
-        embedder_model_name=embedder_model,
-        proxy_scorer=scorer_fn,
-        proxy_model_address=proxy_addr,
-        write_doc_cluster_memmaps=not args.no_doc_memmaps,
-        seed=args.seed,
-        device=args.device,
-    )
+    if is_cos_ibm:
+        c_args = cfg_yaml["datasets"][0].get("class_args", {})
+        meta = build_clustered_cos_ibm_index(
+            dataset_class_args=c_args,
+            source_tokenizer_name=src_tok,
+            output_dir=args.output_dir,
+            total_clusters=total_clusters,
+            clusters_per_shard=clusters_per_shard,
+            macro_groups_per_shard=cp_block.get("macro_groups_per_shard"),
+            sample_docs_per_cluster=args.sample_docs_per_cluster,
+            proxy_docs_per_cluster=args.proxy_docs_per_cluster,
+            embedder_model_name=embedder_model,
+            proxy_scorer=scorer_fn,
+            proxy_model_address=proxy_addr,
+            seed=args.seed,
+            device=args.device,
+        )
+    else:
+        meta = build_clustered_megatron_index(
+            prefixes=prefixes,
+            shard_weights=shard_weights,
+            source_tokenizer_name=src_tok,
+            output_dir=args.output_dir,
+            total_clusters=total_clusters,
+            clusters_per_shard=clusters_per_shard,
+            macro_groups_per_shard=cp_block.get("macro_groups_per_shard"),
+            sample_docs_per_cluster=args.sample_docs_per_cluster,
+            proxy_docs_per_cluster=args.proxy_docs_per_cluster,
+            max_routed_docs_per_shard=max_routed,
+            embedder_model_name=embedder_model,
+            proxy_scorer=scorer_fn,
+            proxy_model_address=proxy_addr,
+            write_doc_cluster_memmaps=not args.no_doc_memmaps,
+            seed=args.seed,
+            device=args.device,
+        )
 
     print(f"\n[DONE] Built {meta.total_clusters}-cluster semantic index in {meta.build_wall_sec:.1f}s -> {args.output_dir}")
     print(f"  Router validation agreement: {meta.router_validation}")

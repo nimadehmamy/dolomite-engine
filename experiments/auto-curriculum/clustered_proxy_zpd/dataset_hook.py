@@ -61,6 +61,7 @@ from .clustering import (
     ClusteredIndexMetadata,
     FastHashedClusterRouter,
     allocate_clusters_per_shard,
+    build_clustered_cos_ibm_index,
     build_clustered_megatron_index,
     dedup_shard_names,
     doc_cluster_memmap_filename,
@@ -483,21 +484,243 @@ def _resolve_or_build_cluster_index(
     return index_dir, meta, proxy_scorer
 
 
+def _get_clustered_proxy_zpd_cos_ibm_dataloaders(
+    args: TrainingArgs,
+    tokenizer: Any,
+    cp_cfg: ClusteredProxyZPDConfig,
+    zpd_lp_state: Optional[Dict[str, Any]] = None,
+) -> Tuple[Any, List[Any], List[Any]]:
+    """Build 64-Cluster Semantic + Proxy (`nats/byte`) `ZPD+LP` DataLoader for COS / Parquet / Arrow
+    `strata` (`FSDPDataset` / `IBMDataset`), writing zero shard files to the PVC.
+    """
+    from lm_engine.training.data.ibm import (
+        _build_fast_token_byte_table,
+        _build_zpd_lp_semantic_probe_batches,
+        _dedup_corpus_names,
+        _load_cos_cluster_index,
+        build_semantic_experimental_data_loader,
+        parse_data_args,
+        train_config,
+    )
+
+    ds_cfg = args.datasets[0]
+    class_args = ds_cfg.class_args
+    cfg = train_config(class_args)
+    cfg.set("batch_size", args.training_parameters.micro_batch_size)
+    cfg.set("seq_len", cfg.sequence_length)
+    cfg.set("checkpoint_interval", args.save_args.save_interval)
+    cfg.set("gradient_accumulation_steps", args.training_parameters.gradient_accumulation_steps)
+
+    micro_batch_size = int(args.training_parameters.micro_batch_size)
+    sequence_length = int(cfg.sequence_length)
+    assert args.distributed_args.num_pipeline_stages == 1, "Clustered Proxy ZPD+LP requires num_pipeline_stages == 1"
+
+    datasets_raw, weights_raw = parse_data_args(cfg.datasets, getattr(cfg, "weights", None))
+    if not datasets_raw:
+        raise ValueError("Clustered Proxy ZPD+LP on FSDPDataset/IBMDataset requires explicit `datasets` in class_args")
+    corpora = [str(c) for c in datasets_raw]
+    if weights_raw is None:
+        weights_raw = [1.0] * len(corpora)
+    w_sum = float(sum(weights_raw)) or float(len(corpora))
+    corpus_priors = [float(w) / w_sum for w in weights_raw]
+
+    source_tokenizer_name = str(class_args.get("source_tokenizer_name") or args.tokenizer_args.tokenizer_name)
+    index_dir = Path(
+        cp_cfg.cluster_index_dir
+        if cp_cfg.cluster_index_dir
+        else os.path.join(args.save_args.save_path, "cluster64_index")
+    )
+    meta_path = index_dir / "cluster64_proxy_meta.json"
+    npz_path = index_dir / "cluster64_router_and_centroids.npz"
+
+    is_dist = ProcessGroupManager.is_initialized() and torch.distributed.is_initialized()
+    rank = torch.distributed.get_rank() if is_dist else 0
+
+    if not meta_path.exists() or not npz_path.exists():
+        if not cp_cfg.auto_build_index_if_missing:
+            raise FileNotFoundError(
+                f"64-cluster COS index not found at {index_dir} (`cluster64_router_and_centroids.npz` missing) "
+                f"and `auto_build_index_if_missing=False`. Run `scripts/build_64cluster_index.py` first!"
+            )
+        if rank == 0:
+            log_rank_0(
+                logging.INFO,
+                f"> [Clustered64-Proxy-ZPD] Building {cp_cfg.total_clusters}-cluster COS semantic index in {index_dir} ...",
+            )
+            offline_scorer_fn = None
+            if cp_cfg.proxy_model_address and cp_cfg.proxy_eval_mode == "cached_cluster_floors":
+                addr = cp_cfg.proxy_model_address
+                is_floor_file = addr.startswith("file://") or addr.lower().endswith((".json", ".npz"))
+                if not is_floor_file:
+                    tmp_scorer = build_proxy_scorer(
+                        proxy_model_address=addr,
+                        proxy_eval_mode="online_paired_probe",
+                        offload_proxy_to_cpu=cp_cfg.offload_proxy_to_cpu,
+                        max_seq_len=cp_cfg.proxy_max_seq_len,
+                        batch_size=cp_cfg.proxy_batch_size,
+                        source_tokenizer_name=source_tokenizer_name,
+                        http_model_name=cp_cfg.http_model_name,
+                        http_timeout_sec=cp_cfg.http_timeout_sec,
+                        trust_remote_code=cp_cfg.trust_remote_code,
+                    )
+                    offline_scorer_fn = lambda docs: tmp_scorer.score_texts(docs).to_dict()
+
+            build_clustered_cos_ibm_index(
+                dataset_class_args=class_args,
+                source_tokenizer_name=source_tokenizer_name,
+                output_dir=index_dir,
+                tokenizer=tokenizer,
+                total_clusters=cp_cfg.total_clusters,
+                clusters_per_shard=cp_cfg.clusters_per_shard,
+                macro_groups_per_shard=cp_cfg.macro_groups_per_shard,
+                sample_docs_per_cluster=cp_cfg.sample_docs_per_cluster,
+                proxy_docs_per_cluster=cp_cfg.proxy_docs_per_cluster,
+                embedder_model_name=cp_cfg.embedder_model_name,
+                proxy_scorer=offline_scorer_fn,
+                proxy_model_address=cp_cfg.proxy_model_address,
+                quality_min_mult=cp_cfg.quality_min_mult,
+                quality_max_mult=cp_cfg.quality_max_mult,
+                seed=args.random_args.seed,
+            )
+        if is_dist:
+            torch.distributed.barrier()
+
+    proxy_scorer: Optional[BaseProxyScorer] = None
+    if cp_cfg.proxy_model_address:
+        proxy_scorer = build_proxy_scorer(
+            proxy_model_address=cp_cfg.proxy_model_address,
+            proxy_eval_mode=cp_cfg.proxy_eval_mode,
+            offload_proxy_to_cpu=cp_cfg.offload_proxy_to_cpu,
+            max_seq_len=cp_cfg.proxy_max_seq_len,
+            batch_size=cp_cfg.proxy_batch_size,
+            source_tokenizer_name=source_tokenizer_name,
+            http_model_name=cp_cfg.http_model_name,
+            http_timeout_sec=cp_cfg.http_timeout_sec,
+            trust_remote_code=cp_cfg.trust_remote_code,
+        )
+
+    token_byte_table = _build_fast_token_byte_table(tokenizer)
+    (
+        router_heads,
+        n_features,
+        arm_names_by_corpus,
+        arm_names,
+        arm_priors,
+        quality_mults,
+        ref_npb_list,
+        _,
+    ) = _load_cos_cluster_index(str(index_dir), corpora, corpus_priors)
+
+    deduped = _dedup_corpus_names(corpora)
+    arm_shard_names: List[str] = []
+    arm_macro_groups: List[str] = []
+    arm_init_proxy_npb: List[Optional[float]] = []
+    arm_init_qmult: List[Optional[float]] = []
+    flat_idx = 0
+    for s_name, c_arms in zip(deduped, arm_names_by_corpus):
+        m_grp = (
+            str(cp_cfg.macro_groups_per_shard.get(s_name, s_name))
+            if (cp_cfg.macro_groups_per_shard and isinstance(cp_cfg.macro_groups_per_shard, dict))
+            else s_name
+        )
+        for a_name in c_arms:
+            ref_val = ref_npb_list[flat_idx]
+            q_val: Optional[float] = quality_mults[flat_idx] if ref_val is not None else None
+            if proxy_scorer is not None and not proxy_scorer.supports_online_scoring:
+                ext_floor = proxy_scorer.get_cached_floor(a_name, cluster_id=flat_idx)
+                if ext_floor is None and "::" in a_name:
+                    ext_floor = proxy_scorer.get_cached_floor(a_name.replace("::", ":"), cluster_id=flat_idx)
+                if ext_floor is not None:
+                    ref_val = ext_floor
+                    q_val = None
+            arm_shard_names.append(s_name)
+            arm_macro_groups.append(m_grp)
+            arm_init_proxy_npb.append(ref_val)
+            arm_init_qmult.append(q_val)
+            flat_idx += 1
+
+    scheduler = ClusteredProxyZPDScheduler(
+        arm_names=arm_names,
+        base_priors=arm_priors,
+        cfg=cp_cfg,
+        shard_names=arm_shard_names,
+        macro_groups=arm_macro_groups,
+        initial_proxy_npb=arm_init_proxy_npb,
+        quality_multipliers=arm_init_qmult if all(q is not None for q in arm_init_qmult) else None,
+    )
+    if zpd_lp_state is not None:
+        scheduler.load_state_dict(zpd_lp_state.get("scheduler"))
+
+    weights_shm = torch.tensor(scheduler.get_weights(), dtype=torch.float64).share_memory_()
+    train_dataloader = build_semantic_experimental_data_loader(
+        cfg,
+        tokenizer,
+        router_heads=router_heads,
+        n_features=n_features,
+        arm_weights=scheduler.get_weights(),
+        weights_shm=weights_shm,
+        token_byte_table=token_byte_table,
+    )
+    probe_batches_per_arm = _build_zpd_lp_semantic_probe_batches(
+        cfg,
+        tokenizer,
+        corpora=corpora,
+        router_heads=router_heads,
+        n_features=n_features,
+        arm_names_by_corpus=arm_names_by_corpus,
+        micro_batch_size=micro_batch_size,
+        probe_steps=cp_cfg.probe_steps,
+        token_byte_table=token_byte_table,
+    )
+
+    controller = ClusteredProxyZPDController(
+        scheduler=scheduler,
+        weights_shm=weights_shm,
+        probe_batches_per_arm=probe_batches_per_arm,
+        micro_batch_size=micro_batch_size,
+        sequence_length=sequence_length,
+        student_tokenizer=tokenizer,
+        proxy_scorer=proxy_scorer,
+    )
+    if zpd_lp_state is not None:
+        controller.load_state_dict(zpd_lp_state)
+    ZPDLPController.set_active(controller)  # type: ignore[arg-type]
+    try:
+        train_dataloader.zpd_lp_controller = controller
+    except Exception:
+        pass
+
+    log_rank_0(
+        logging.INFO,
+        f"> [Clustered64-Proxy-ZPD COS] Created {len(arm_names)} semantic arms "
+        f"(mode={cp_cfg.proxy_eval_mode}, crosstalk={cp_cfg.enable_task_crosstalk}, index={index_dir})",
+    )
+    return train_dataloader, [], []
+
+
 def get_clustered_proxy_zpd_dataloaders(
     args: TrainingArgs,
     tokenizer: Any,
     consumed_samples: int,
     cp_cfg: ClusteredProxyZPDConfig,
     zpd_lp_state: Optional[Dict[str, Any]] = None,
-) -> Tuple[Optional[ZPDLPDataLoaderIterator], List[Optional[Iterable]], List[Optional[Iterable]]]:
+) -> Tuple[Any, List[Optional[Iterable]], List[Optional[Iterable]]]:
     """Build 64-Cluster Semantic + Proxy `ZPD+LP` training DataLoader alongside standard
-    baseline-matched static-blend `val` & `test` DataLoaders for `MegatronDataset` or
-    `RetokenizedMegatronDataset`.
+    baseline-matched static-blend `val` & `test` DataLoaders for `MegatronDataset`,
+    `RetokenizedMegatronDataset`, or COS/Parquet/Arrow `FSDPDataset` / `IBMDataset`.
     """
     assert len(args.datasets) == 1
     ds_cfg = args.datasets[0]
     class_name = ds_cfg.class_name
     class_args = ds_cfg.class_args
+
+    if class_name in ("FSDPDataset", "IBMDataset"):
+        return _get_clustered_proxy_zpd_cos_ibm_dataloaders(
+            args=args,
+            tokenizer=tokenizer,
+            cp_cfg=cp_cfg,
+            zpd_lp_state=zpd_lp_state,
+        )
 
     assert ds_cfg.max_input_tokens is None
     assert ds_cfg.max_output_tokens is None
@@ -507,7 +730,8 @@ def get_clustered_proxy_zpd_dataloaders(
     is_retok = class_name == "RetokenizedMegatronDataset"
     if class_name not in ("MegatronDataset", "RetokenizedMegatronDataset"):
         raise ValueError(
-            f"Clustered Proxy ZPD+LP supports MegatronDataset and RetokenizedMegatronDataset, got {class_name!r}"
+            f"Clustered Proxy ZPD+LP supports MegatronDataset, RetokenizedMegatronDataset, "
+            f"and FSDPDataset/IBMDataset, got {class_name!r}"
         )
 
     micro_batch_size = args.training_parameters.micro_batch_size

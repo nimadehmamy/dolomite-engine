@@ -1067,3 +1067,232 @@ def build_clustered_megatron_index(
     )
     meta.save_json(out_path / "cluster64_proxy_meta.json")
     return meta
+
+
+def build_clustered_cos_ibm_index(
+    dataset_class_args: Mapping[str, Any],
+    source_tokenizer_name: str,
+    output_dir: str | Path,
+    tokenizer: Any = None,
+    total_clusters: int = 64,
+    clusters_per_shard: Optional[Mapping[str, int] | Sequence[int]] = None,
+    macro_groups_per_shard: Optional[Mapping[str, str] | Sequence[str]] = None,
+    sample_docs_per_cluster: int = 256,
+    proxy_docs_per_cluster: int = 32,
+    embedder_model_name: str = DEFAULT_BGE_MODEL_NAME,
+    proxy_scorer: Optional[Callable[[Sequence[str]], Dict[str, float]]] = None,
+    proxy_model_address: Optional[str] = None,
+    n_features: int = 32768,
+    kmeans_iters: int = 28,
+    quality_min_mult: float = 0.35,
+    quality_max_mult: float = 1.15,
+    seed: int = 42,
+    device: Optional[str | torch.device] = None,
+) -> ClusteredIndexMetadata:
+    """Build 64-cluster `BAAI/bge-small-en-v1.5` semantic router + `nats/byte` proxy floor index
+    directly from an `FSDPDataset` / `IBMDataset` (`strata`) configuration (COS-streaming
+    `LME_COS_STREAM=1`, local Parquet, or Arrow), writing zero shard files to the PVC.
+
+    Writes to `output_dir`:
+      - `cluster64_proxy_meta.json`
+      - `cluster64_router_and_centroids.npz`
+    """
+    from transformers import AutoTokenizer
+    from lm_engine.training.data.ibm import (
+        _build_fast_token_byte_table,
+        _corpus_chunk_source,
+        _decode_doc_prefix_fast,
+        _iter_whole_docs,
+        parse_data_args,
+        train_config,
+    )
+
+    t0 = time.perf_counter()
+    out_path = Path(output_dir)
+    out_path.mkdir(parents=True, exist_ok=True)
+
+    cfg = train_config(dict(dataset_class_args))
+    if not hasattr(cfg, "seq_len") and hasattr(cfg, "sequence_length"):
+        cfg.set("seq_len", cfg.sequence_length)
+
+    corpora_raw, weights_raw = parse_data_args(cfg.datasets, getattr(cfg, "weights", None))
+    if not corpora_raw:
+        raise ValueError("build_clustered_cos_ibm_index requires explicit `datasets` in dataset_class_args")
+    corpora = [str(c) for c in corpora_raw]
+    shard_names = dedup_shard_names(corpora)
+
+    if weights_raw is None:
+        w_raw = [1.0] * len(corpora)
+    else:
+        w_raw = [max(0.0, float(w)) for w in weights_raw]
+    w_tot = sum(w_raw) or float(len(corpora))
+    norm_shard_weights = [w / w_tot for w in w_raw]
+
+    k_alloc = allocate_clusters_per_shard(
+        shard_names=shard_names,
+        shard_weights=norm_shard_weights,
+        total_clusters=total_clusters,
+        explicit_clusters_per_shard=clusters_per_shard,
+    )
+
+    if macro_groups_per_shard is None:
+        macro_groups = list(shard_names)
+    elif isinstance(macro_groups_per_shard, Mapping):
+        macro_groups = [str(macro_groups_per_shard.get(s, s)) for s in shard_names]
+    else:
+        macro_groups = [str(g) for g in macro_groups_per_shard]
+
+    tok = tokenizer if tokenizer is not None else AutoTokenizer.from_pretrained(source_tokenizer_name)
+    token_byte_table = _build_fast_token_byte_table(tok)
+    embedder = BgeSmallSemanticEmbedder(model_name=embedder_model_name, device=device)
+
+    texts_by_shard: Dict[str, List[str]] = {}
+    doc_tok_lens_by_shard: Dict[str, List[int]] = {}
+    labels_by_shard: Dict[str, np.ndarray] = {}
+    centroids_by_shard: Dict[str, np.ndarray] = {}
+    topics_by_shard: Dict[str, List[str]] = {}
+    k_by_shard: Dict[str, int] = {}
+
+    delimiter = cfg.eos_token
+    for s_idx, (c_raw, s_name, k_req) in enumerate(zip(corpora, shard_names, k_alloc)):
+        # Use rank=0, worldsize=1, n_logical_shards=1 so COS parquet files are read sequentially without thrash
+        src = _corpus_chunk_source(cfg, tok, c_raw, rank=0, worldsize=1, n_logical_shards=1)
+        src.setup()
+        # Total docs across the corpus (upper bound so small synthetic corpora don't cycle endlessly)
+        corpus_total_docs = max(1, sum(int(d._len) for d in src.data[0].data))
+        k_eff = min(int(k_req), max(1, corpus_total_docs))
+        k_by_shard[s_name] = k_eff
+
+        target_sample = min(corpus_total_docs, max(k_eff * 4, k_eff * int(sample_docs_per_cluster)))
+        sampled_texts: List[str] = []
+        sampled_lens: List[int] = []
+        for full_doc in _iter_whole_docs(iter(src), delimiter):
+            txt = _decode_doc_prefix_fast(
+                full_doc, token_byte_table, tokenizer=tok, delimiter=delimiter, max_tokens=384
+            ).strip()
+            if not txt:
+                txt = f"doc_{len(sampled_texts)}"
+            sampled_texts.append(txt)
+            sampled_lens.append(max(1, len(full_doc) - 1))
+            if len(sampled_texts) >= target_sample:
+                break
+
+        while len(sampled_texts) < k_eff:
+            idx_m = len(sampled_texts) % max(1, len(sampled_texts))
+            sampled_texts.append(sampled_texts[idx_m] if sampled_texts else "doc")
+            sampled_lens.append(sampled_lens[idx_m] if sampled_lens else 64)
+
+        emb = embedder.encode_texts(sampled_texts, max_length=256, batch_size=256)
+        centroids, labels = spherical_kmeans(emb, k=k_eff, n_iter=kmeans_iters, seed=seed + s_idx)
+        topics = name_clusters_tfidf(sampled_texts, labels, k=k_eff, top_terms=3)
+
+        texts_by_shard[s_name] = sampled_texts
+        doc_tok_lens_by_shard[s_name] = sampled_lens
+        labels_by_shard[s_name] = labels
+        centroids_by_shard[s_name] = centroids
+        topics_by_shard[s_name] = topics
+
+    del embedder
+    if torch.cuda.is_available():
+        torch.cuda.empty_cache()
+
+    router, router_stats = FastHashedClusterRouter.fit_groups(
+        texts_by_group=texts_by_shard,
+        labels_by_group=labels_by_shard,
+        k_by_group=k_by_shard,
+        n_features=n_features,
+        seed=seed + 100,
+    )
+    router.save_npz(out_path / "cluster64_router_and_centroids.npz", centroids_by_group=centroids_by_shard)
+
+    shards_meta: List[Dict[str, Any]] = []
+    cluster_entries: List[ClusterArmMeta] = []
+    arm_counter = 0
+
+    for c_raw, s_name, s_weight, m_group in zip(corpora, shard_names, norm_shard_weights, macro_groups):
+        k_eff = k_by_shard[s_name]
+        lbls = labels_by_shard[s_name]
+        tok_lens = np.asarray(doc_tok_lens_by_shard[s_name], dtype=np.int64)
+        tot_toks = max(1, int(tok_lens.sum()))
+        cluster_doc_counts = [int(np.sum(lbls == c_i)) for c_i in range(k_eff)]
+        cluster_tok_shares = [float(tok_lens[lbls == c_i].sum()) / float(tot_toks) for c_i in range(k_eff)]
+        s2 = sum(max(1.0e-6, sh) for sh in cluster_tok_shares) or 1.0
+        cluster_tok_shares = [max(1.0e-6, sh) / s2 for sh in cluster_tok_shares]
+
+        docs_for_proxy: List[List[str]] = [[] for _ in range(k_eff)]
+        for txt, c_lbl in zip(texts_by_shard[s_name], lbls.tolist()):
+            if len(docs_for_proxy[int(c_lbl)]) < proxy_docs_per_cluster:
+                docs_for_proxy[int(c_lbl)].append(txt)
+
+        shards_meta.append(
+            {
+                "shard_name": s_name,
+                "shard_prefix": str(os.path.join(str(cfg.dataset_path), c_raw)),
+                "macro_group": m_group,
+                "shard_weight": round(float(s_weight), 6),
+                "num_clusters": k_eff,
+                "num_docs": int(len(lbls)),
+                "doc_cluster_memmap": None,
+            }
+        )
+
+        for c_i in range(k_eff):
+            topic = topics_by_shard[s_name][c_i]
+            short_topic = "_".join(topic.split("_")[:2])
+            arm_name = f"{sanitize_arm_component(s_name)}:c{c_i:02d}_{sanitize_arm_component(short_topic)}"
+            ref_npb: Optional[float] = None
+            bpt: Optional[float] = None
+            if proxy_scorer is not None and docs_for_proxy[c_i]:
+                sc = proxy_scorer(docs_for_proxy[c_i])
+                ref_npb = round(float(sc["nats_per_byte"]), 5)
+                if "bytes_per_token" in sc and sc["bytes_per_token"] is not None:
+                    bpt = round(float(sc["bytes_per_token"]), 4)
+
+            share = float(cluster_tok_shares[c_i])
+            cluster_entries.append(
+                ClusterArmMeta(
+                    arm_id=arm_counter,
+                    arm_name=arm_name,
+                    shard_name=s_name,
+                    shard_prefix=str(os.path.join(str(cfg.dataset_path), c_raw)),
+                    macro_group=m_group,
+                    local_cluster_id=c_i,
+                    topic_label=topic,
+                    shard_weight=round(float(s_weight), 6),
+                    within_shard_token_share=round(share, 6),
+                    prior=round(float(s_weight) * share, 8),
+                    doc_count=cluster_doc_counts[c_i],
+                    ref_nats_per_byte=ref_npb,
+                    quality_mult=1.0,
+                    bytes_per_token=bpt,
+                )
+            )
+            arm_counter += 1
+
+    p_tot = sum(c.prior for c in cluster_entries) or 1.0
+    for c in cluster_entries:
+        c.prior = float(c.prior / p_tot)
+
+    if all(c.ref_nats_per_byte is not None for c in cluster_entries):
+        q_mults = compute_within_shard_quality_multipliers(
+            shard_names_per_arm=[c.shard_name for c in cluster_entries],
+            ref_nats_per_byte=[float(c.ref_nats_per_byte) for c in cluster_entries],
+            min_mult=quality_min_mult,
+            max_mult=quality_max_mult,
+        )
+        for c, qm in zip(cluster_entries, q_mults):
+            c.quality_mult = round(float(qm), 4)
+
+    meta = ClusteredIndexMetadata(
+        total_clusters=len(cluster_entries),
+        n_features=n_features,
+        embedder_model_name=embedder_model_name,
+        source_tokenizer_name=source_tokenizer_name,
+        proxy_model_address=proxy_model_address,
+        shards=shards_meta,
+        router_validation=router_stats,
+        clusters=cluster_entries,
+        build_wall_sec=time.perf_counter() - t0,
+    )
+    meta.save_json(out_path / "cluster64_proxy_meta.json")
+    return meta

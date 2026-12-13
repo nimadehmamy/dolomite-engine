@@ -492,6 +492,11 @@ class ZPDLPArgs(BaseArgs):
     crosstalk_forgetting_weight: float = 1.6
     pre_zpd_competence_threshold: float = 0.06
     pre_zpd_damping: float = 0.35
+    # Optional precomputed 64-cluster semantic router + proxy-floor index directory for COS/strata
+    # (`FSDPDataset` / `IBMDataset`), built via `experiments/auto-curriculum/scripts/build_64cluster_index.py`
+    cluster_index_dir: str | None = None
+    apply_cluster_quality_mult: bool = True
+    use_cluster_ref_floors: bool = True
 
     def model_post_init(self, __context: Any) -> None:
         assert self.num_tiers_per_shard >= 1, "num_tiers_per_shard must be >= 1"

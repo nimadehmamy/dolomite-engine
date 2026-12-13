@@ -135,6 +135,9 @@ When pretraining across distinct macro domains that differ in shard count and de
 | `crosstalk_exploration_floor` | `float` | `0.20` | Minimum macro-task prior-anchored fraction $\varepsilon_{\text{ct}}$ |
 | `max_macro_weight_mult` / `max_macro_abs_cap` | `float` | `2.0` / `0.85` | Water-filling macro-task cap $P(g) \le \min(\text{abs\_cap},\; \text{mult}\cdot\Pi_g)$ |
 | `arm_ref_losses` | `list[float] \| null` | `null` | Optional per-arm reference/proxy NLL floors for `zpd_mode: "excess_nll"` |
+| `cluster_index_dir` | `str \| null` | `null` | Optional 64-cluster semantic router + proxy-floor index dir for COS/Parquet `FSDPDataset` / `IBMDataset` (`0` PVC shard files, `0` GPU proxy) |
+| `apply_cluster_quality_mult` | `bool` | `true` | Apply within-shard RHO-1/Mindermann `quality_mult` from `cluster64_proxy_meta.json` when `cluster_index_dir` is set |
+| `use_cluster_ref_floors` | `bool` | `true` | Auto-populate `arm_ref_losses` + `zpd_mode: "excess_nll"` from `cluster64_proxy_meta.json` `ref_nats_per_byte` floors on COS `strata` |
 
 ### 1.6 Matched 6-Policy Benchmark on `granite-4-cmix-FULL` (`Web + MegaMath + FineMath`)
 

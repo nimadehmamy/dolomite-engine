@@ -952,4 +952,257 @@ def test_clustered_proxy_task_crosstalk_unifies_within_shard_quality_and_cross_t
         assert res.bpb < 1.8, f"Expected trained 32B proxy bpb < 1.8 after SwiGLU [u,g]->[g,u] interleave, got {res.bpb:.3f}"
 
 
+def test_cos_strata_64cluster_semantic_router_both_native_and_standalone(monkeypatch) -> None:
+    """Verify COS-streaming `strata` (`FSDPDataset` + `COSParquetHandler` + `LME_COS_STREAM=1` + zero-placeholder
+    `meta/counts.csv`) works end-to-end with 64-cluster semantic routing + proxy `nats/byte` floors + 2-level
+    Task Cross-Talk across BOTH:
+      1) `build_clustered_cos_ibm_index` (offline/auto index builder over COS streams),
+      2) Native `lm_engine` (`get_pretraining_dataloaders` with `zpd_lp_args.cluster_index_dir` + `excess_nll`),
+      3) Standalone `clustered_proxy_zpd` (`get_clustered_proxy_zpd_dataloaders` + `ClusteredProxyZPDController`),
+      4) `ac_350M_bpe_cl100k_cos_clustered64_crosstalk.yml` config validation.
+    """
+    import csv
+    from unittest.mock import patch
+    import pandas as pd
+    import pyarrow.fs as pafs
+    from lm_engine.training.data.pretraining import get_pretraining_dataloaders
+    from clustered_proxy_zpd import build_clustered_cos_ibm_index, get_clustered_proxy_zpd_dataloaders
+
+    # 1. Validate COS 350M YAML config parses cleanly
+    cos_yml = AUTO_CURR_DIR / "configs" / "ac_350M_bpe_cl100k_cos_clustered64_crosstalk.yml"
+    clean_cos_dict, cp_cos_cfg = parse_entrypoint_args(["--config", str(cos_yml)])
+    parsed_cos_train = TrainingArgs(**clean_cos_dict)
+    assert cp_cos_cfg.enabled is True
+    assert cp_cos_cfg.enable_task_crosstalk is True
+    assert parsed_cos_train.datasets[0].class_name == "FSDPDataset"
+
+    src_tok_path = _resolve_test_source_tokenizer()
+    is_granite = "granite" in src_tok_path
+    tok = AutoTokenizer.from_pretrained(src_tok_path)
+    vocab_sz = 100352 if is_granite else 256
+    eos_id = 100257 if is_granite else 0
+    pad_id = 100256 if is_granite else 0
+
+    with (
+        tempfile.TemporaryDirectory() as tmpdir,
+        ProcessGroupManager.set_dummy_tensor_parallel_world_size(1),
+        ProcessGroupManager.set_dummy_pipeline_parallel_world_size(1),
+        ProcessGroupManager.set_dummy_data_parallel_world_size(1),
+        ProcessGroupManager.set_dummy_data_parallel_rank(0),
+    ):
+        tmp_path = Path(tmpdir)
+        cos_store = tmp_path / "cos_s3"
+        bucket = "vela-bucket"
+        cos_root = "strata-mix"
+        corpora_docs = {
+            "web_0": (
+                ["Thermodynamics entropy Carnot heat engine physics lecture notes. " * 6 for _ in range(20)]
+                + ["Medieval gothic architecture cathedral stone masonry history. " * 6 for _ in range(20)]
+                + ["ERROR 502 server gateway hash 99182301 broken noisy scrape! " * 6 for _ in range(20)]
+            ),
+            "web_1": (
+                ["Molecular biology DNA transcription ribosome protein synthesis. " * 6 for _ in range(20)]
+                + ["Macroeconomics inflation central bank interest rate monetary policy. " * 6 for _ in range(20)]
+                + ["404 undefined null trace stack dump corrupted forum spam! " * 6 for _ in range(20)]
+            ),
+            "megamath": (
+                ["Theorem: Let G be a finite group and H a normal subgroup of G. " * 6 for _ in range(25)]
+                + ["Lemma: Every compact metric space is complete and totally bounded. " * 6 for _ in range(25)]
+            ),
+            "finemath": (
+                ["Step 1: Add 4 to both sides of 2x - 4 = 10 to obtain 2x = 14, so x = 7. " * 6 for _ in range(25)]
+                + ["Compute the area of a triangle with base 8 cm and height 5 cm: A = 20 cm^2. " * 6 for _ in range(25)]
+            ),
+        }
+
+        # Zero-placeholder PVC manifest dir (`meta/counts.csv` + empty subdirs; 0 parquet files on PVC!)
+        pvc_dir = tmp_path / "pvc_manifest"
+        (pvc_dir / "meta").mkdir(parents=True)
+        rows_csv = []
+        for cname, docs in corpora_docs.items():
+            (pvc_dir / cname).mkdir(parents=True, exist_ok=True)
+            out_pq = cos_store / bucket / cos_root / cname / "part_000.parquet"
+            out_pq.parent.mkdir(parents=True, exist_ok=True)
+            pd.DataFrame({"contents": docs}).to_parquet(out_pq, index=False)
+            rows_csv.append(
+                {
+                    "dataset/filename": f"/cos/{cname}/part_000.parquet",
+                    "documents": len(docs),
+                    "tokens": len(docs) * 64,
+                    "size": out_pq.stat().st_size,
+                }
+            )
+        with open(pvc_dir / "meta" / "counts.csv", "w", newline="") as f:
+            writer = csv.DictWriter(f, fieldnames=["dataset/filename", "documents", "tokens", "size"])
+            writer.writeheader()
+            writer.writerows(rows_csv)
+
+        local_s3_fs = pafs.SubTreeFileSystem(str(cos_store), pafs.LocalFileSystem())
+        monkeypatch.setenv("LME_COS_STREAM", "1")
+        monkeypatch.setenv("LME_PRELOAD_BUFFER", "16")
+
+        # Save a tiny unsharded proxy checkpoint to score `ref_nats_per_byte` floors
+        proxy_ckpt_dir = tmp_path / "proxy_ckpt"
+        proxy_ckpt_dir.mkdir(parents=True)
+        proxy_cfg = GPTBaseConfig(**_make_tiny_gpt_config_dict(vocab_sz, eos_id, eos_id, pad_id))
+        proxy_model = GPTBaseForCausalLM(proxy_cfg).eval()
+        tok.save_pretrained(str(proxy_ckpt_dir))
+        LLMAdapter_HF(proxy_model).save_pretrained(str(proxy_ckpt_dir))
+        scorer = build_proxy_scorer(str(proxy_ckpt_dir), proxy_eval_mode="online_paired_probe", device="cpu")
+
+        seq_len = 24
+        cos_class_args = {
+            "dataset_path": str(pvc_dir),
+            "datasets": ["web_0", "web_1", "megamath", "finemath"],
+            "weights": [0.35, 0.35, 0.15, 0.15],
+            "sequence_length": seq_len,
+            "file_type": "hf_parquet",
+            "col_name": "contents",
+            "cos_stream": True,
+            "cos_bucket": bucket,
+            "cos_root": cos_root,
+            "cos_cache_dir": str(tmp_path / "cos_cache"),
+            "cos_keep": 2,
+            "bos_token": -1,
+            "eos_token": eos_id,
+            "drop_tokens": "",
+            "logical_shards": 4,
+            "num_workers": 0,
+            "enable_checkpoint": False,
+            "checkpoint_model_weights_only": True,
+            "checkpoint_folder": str(tmp_path / "dl_ckp"),
+        }
+
+        index_dir = tmp_path / "cos_cluster_index"
+        with patch("lm_engine.training.data.ibm.COSParquetHandler._s3", return_value=local_s3_fs):
+            # A) Build heterogeneous `[3, 3, 2, 2] = 10`-cluster index directly from COS stream
+            meta = build_clustered_cos_ibm_index(
+                dataset_class_args=cos_class_args,
+                source_tokenizer_name=src_tok_path,
+                output_dir=index_dir,
+                tokenizer=tok,
+                total_clusters=10,
+                clusters_per_shard=[3, 3, 2, 2],
+                sample_docs_per_cluster=12,
+                proxy_docs_per_cluster=6,
+                embedder_model_name="hashed_384d",
+                proxy_scorer=lambda docs: scorer.score_texts(docs).to_dict(),
+                proxy_model_address=str(proxy_ckpt_dir),
+            )
+            assert meta.total_clusters == 10
+            assert all(c.ref_nats_per_byte is not None for c in meta.clusters)
+            # Zero `.uint8` memmap files written for COS streaming!
+            assert not list(index_dir.glob("*.uint8"))
+
+            base_train_dict = {
+                "datasets": [
+                    {
+                        "class_name": "FSDPDataset",
+                        "data_name": "cos_strata",
+                        "data_sampling_ratio": 1,
+                        "class_args": cos_class_args,
+                    }
+                ],
+                "tokenizer_args": {"tokenizer_name": src_tok_path},
+                "model_args": {"pretrained_config": _make_tiny_gpt_config_dict(vocab_sz, eos_id, eos_id, pad_id)},
+                "tuning_args": {"tuning_method": "pretraining"},
+                "save_args": {"save_path": str(tmp_path / "save_cos"), "save_interval": 10},
+                "optimizer_args": {
+                    "class_name": "TorchAdamW",
+                    "param_groups": "configs/param-groups/normal.yml",
+                    "class_args": {"lr": 3e-3, "weight_decay": 0.1, "betas": [0.9, 0.95], "eps": 1e-8},
+                },
+                "training_parameters": {
+                    "num_training_steps": 8,
+                    "eval_interval": 8,
+                    "eval_during_training": False,
+                    "micro_batch_size": 2,
+                    "gradient_accumulation_steps": 1,
+                },
+            }
+
+            wrapper = ModelWrapperForPretraining(
+                model_name=None,
+                pretrained_config=TrainingArgs(**base_train_dict).model_args.pretrained_config,
+                dtype=torch.float32,
+                efficient_initialization=False,
+                use_padding_free_transformer=False,
+                sequence_length=seq_len,
+                micro_batch_size=2,
+                sequence_parallel=False,
+                num_pipeline_stages=1,
+                pipeline_stage_id=0,
+                tokenizer_name=src_tok_path,
+                keep_in_fp32=True,
+            )
+            device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+            wrapper = wrapper.to(device)
+            mc = ModelContainer([wrapper])
+
+            # B) Native `lm_engine` (`zpd_lp_args.cluster_index_dir` + `enable_task_crosstalk=True`)
+            native_dict = dict(base_train_dict)
+            native_dict["zpd_lp_args"] = {
+                "enabled": True,
+                "cluster_index_dir": str(index_dir),
+                "apply_cluster_quality_mult": True,
+                "use_cluster_ref_floors": True,
+                "probe_interval": 2,
+                "probe_steps": 1,
+                "enable_task_crosstalk": True,
+            }
+            args_native = TrainingArgs(**native_dict)
+            args_native.training_parameters.reset_training_parameters(data_loading_world_size=1)
+
+            dl_native, _, _ = get_pretraining_dataloaders(args_native, wrapper.tokenizer, consumed_samples=0)
+            ctrl_native = getattr(dl_native, "zpd_lp_controller", None)
+            assert ctrl_native is not None
+            assert ctrl_native.num_arms == 10
+            assert ctrl_native.scheduler.cfg.zpd_mode == "excess_nll"
+            assert ctrl_native.scheduler.cfg.arm_ref_losses is not None and len(ctrl_native.scheduler.cfg.arm_ref_losses) == 10
+            assert list(ctrl_native.scheduler._group_to_indices.keys()) == ["web", "megamath", "finemath"]
+
+            b0 = next(dl_native).to(device)
+            wrapper(b0, lm_loss_multiplier=1.0 / float(2 * seq_len))["loss"].backward()
+            ctrl_native.probe_and_update(mc, global_step=0)
+            m_nat = ctrl_native.probe_and_update(mc, global_step=2)
+            assert "macro_group_weight/web" in m_nat
+            assert math.isclose(sum(ctrl_native.weights_shm.tolist()), 1.0, rel_tol=1e-6)
+            assert tuple(next(dl_native).shape) == (2, seq_len + 1)
+
+            # C) Standalone `clustered_proxy_zpd` (`get_clustered_proxy_zpd_dataloaders` + `ClusteredProxyZPDController`)
+            args_sa = TrainingArgs(**base_train_dict)
+            args_sa.training_parameters.reset_training_parameters(data_loading_world_size=1)
+            cp_sa = ClusteredProxyZPDConfig(
+                enabled=True,
+                cluster_index_dir=str(index_dir),
+                total_clusters=10,
+                clusters_per_shard=[3, 3, 2, 2],
+                proxy_model_address=str(proxy_ckpt_dir),
+                proxy_eval_mode="online_paired_probe",
+                proxy_probe_stride=1,
+                probe_interval=2,
+                probe_steps=1,
+                preserve_shard_macro_budget=False,
+                enable_task_crosstalk=True,
+            )
+            dl_sa, _, _ = get_clustered_proxy_zpd_dataloaders(
+                args=args_sa,
+                tokenizer=wrapper.tokenizer,
+                consumed_samples=0,
+                cp_cfg=cp_sa,
+            )
+            ctrl_sa = getattr(dl_sa, "zpd_lp_controller", None)
+            assert ctrl_sa is not None
+            assert ctrl_sa.num_arms == 10
+            assert list(ctrl_sa.scheduler._group_to_indices.keys()) == ["web", "megamath", "finemath"]
+
+            ctrl_sa.probe_and_update(mc, global_step=0)
+            m_sa = ctrl_sa.probe_and_update(mc, global_step=2)
+            assert "macro_student_npb" in m_sa
+            assert "macro_group_weight/web" in m_sa
+            assert math.isclose(sum(ctrl_sa.weights_shm.tolist()), 1.0, rel_tol=1e-6)
+            assert tuple(next(dl_sa).shape) == (2, seq_len + 1)
+
+
+
 
