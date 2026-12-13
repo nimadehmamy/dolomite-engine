@@ -23,6 +23,7 @@ from lm_engine.training.data.megatron.zpd_lp_dataset import (
     SoftenedZPDLPScheduler,
     accuracy_band_zpd_score,
     cap_and_renormalize_weights,
+    infer_macro_task_group,
 )
 from lm_engine.training.hf_adapter import LLMAdapter_HF
 from lm_engine.training.model_wrapper import ModelWrapperForPretraining
@@ -480,3 +481,104 @@ def test_end_to_end_compact4k_retokenized_zpd_lp_and_param_groups() -> None:
             opt.step()
         ctrl.probe_and_update(model_container=model_container, global_step=3)
         assert len(val_dls) == 1 and val_dls[0] is not None
+
+
+def test_task_crosstalk_developmental_ordering_excess_nll_and_yaml_configs() -> None:
+    """Verify 2-Level Task Cross-Talk (`enable_task_crosstalk=True`) orders Nemotron Web -> FineMath -> MegaMath,
+    canonicalizes multi-shard task names, supports `excess_nll` reference floors, and validates new 350M YAML configs.
+    """
+    # 1. Canonical macro task grouping across multi-shard splits & COS tiers
+    assert infer_macro_task_group("web-nemotron-cc-hq-p2_0:easy") == "web-nemotron-cc-hq-p2"
+    assert infer_macro_task_group("web-nemotron-cc-hq-p2_1:hard") == "web-nemotron-cc-hq-p2"
+    assert infer_macro_task_group("megamath-web-pro_0:medium") == "megamath-web-pro"
+    assert infer_macro_task_group("finemath-3plus-rewritten_0:easy") == "finemath-3plus-rewritten"
+    assert infer_macro_task_group("corpusA::t2") == "corpusA"
+
+    # 2. Developmental ordering across Dolomite's 4 shards x 2 tiers = 8 arms (3 macro tasks: 0.70 web, 0.15 megamath, 0.15 finemath)
+    arms = [
+        "web-nemotron-cc-hq-p2_0:easy",
+        "web-nemotron-cc-hq-p2_0:hard",
+        "web-nemotron-cc-hq-p2_1:easy",
+        "web-nemotron-cc-hq-p2_1:hard",
+        "megamath-web-pro_0:easy",
+        "megamath-web-pro_0:hard",
+        "finemath-3plus-rewritten_0:easy",
+        "finemath-3plus-rewritten_0:hard",
+    ]
+    priors = [0.175, 0.175, 0.175, 0.175, 0.075, 0.075, 0.075, 0.075]
+    cfg = ZPDLPArgs(
+        enabled=True,
+        enable_task_crosstalk=True,
+        crosstalk_temperature=0.40,
+        crosstalk_exploration_floor=0.20,
+        max_macro_weight_mult=2.0,
+        max_macro_abs_cap=0.85,
+        lp_window_probes=3,
+    )
+    sched = SoftenedZPDLPScheduler(arm_names=arms, base_priors=priors, cfg=cfg)
+    assert list(sched._group_to_indices.keys()) == [
+        "web-nemotron-cc-hq-p2",
+        "megamath-web-pro",
+        "finemath-3plus-rewritten",
+    ]
+
+    # Phase A (early pretraining): Web is in ZPD & dropping rapidly; MegaMath is pre-ZPD (very low competence, flat loss)
+    sched.update(
+        step=0,
+        arm_losses=[5.2, 5.6, 5.2, 5.6, 4.8, 5.4, 4.5, 5.0],
+        arm_zpd_scores=[0.75, 0.55, 0.75, 0.55, 0.25, 0.10, 0.45, 0.25],
+        arm_competences=[0.35, 0.20, 0.35, 0.20, 0.03, 0.01, 0.12, 0.05],
+    )
+    sched.update(
+        step=250,
+        arm_losses=[4.3, 4.9, 4.3, 4.9, 4.799, 5.399, 4.35, 4.92],
+        arm_zpd_scores=[0.88, 0.68, 0.88, 0.68, 0.25, 0.10, 0.55, 0.30],
+        arm_competences=[0.46, 0.28, 0.46, 0.28, 0.03, 0.01, 0.16, 0.07],
+    )
+    mw_early = sched.get_macro_group_weights()
+    assert math.isclose(sum(mw_early.values()), 1.0, rel_tol=1e-9)
+    assert mw_early["web-nemotron-cc-hq-p2"] > 0.70, "Early active Web prose should expand above 0.70 static prior"
+    assert mw_early["finemath-3plus-rewritten"] > mw_early["megamath-web-pro"], "FineMath bridge should lead pre-ZPD MegaMath early"
+
+    # Phase B (mid pretraining): Web plateaus while FineMath + MegaMath hit peak ZPD & rapid LP
+    for step_i, (m_loss, f_loss) in enumerate([(4.10, 3.60), (3.45, 3.05), (2.95, 2.65)], start=2):
+        sched.update(
+            step=step_i * 250,
+            arm_losses=[4.28, 4.87, 4.28, 4.87, m_loss, m_loss + 0.35, f_loss, f_loss + 0.30],
+            arm_zpd_scores=[0.42, 0.48, 0.42, 0.48, 0.92, 0.80, 0.94, 0.85],
+            arm_competences=[0.78, 0.65, 0.78, 0.65, 0.48, 0.34, 0.52, 0.40],
+        )
+    mw_mid = sched.get_macro_group_weights()
+    math_share = mw_mid["megamath-web-pro"] + mw_mid["finemath-3plus-rewritten"]
+    assert math_share > 0.40, f"Expected math macro share to surge above 0.40 (static 0.30), got {math_share:.4f}"
+    assert mw_mid["megamath-web-pro"] <= 2.0 * 0.15 + 1e-9
+    assert mw_mid["finemath-3plus-rewritten"] <= 2.0 * 0.15 + 1e-9
+    assert mw_mid["web-nemotron-cc-hq-p2"] >= 0.20 * 0.70 - 1e-9
+
+    # Checkpoint state_dict round-trip
+    st_dict = sched.state_dict()
+    sched2 = SoftenedZPDLPScheduler(arm_names=arms, base_priors=priors, cfg=cfg)
+    sched2.load_state_dict(st_dict)
+    assert sched2.get_weights() == pytest.approx(sched.get_weights(), abs=1e-9)
+
+    # 3. `excess_nll` mode suppresses irreducible web noise where curr_loss ~ ref_loss
+    cfg_exc = ZPDLPArgs(
+        enabled=True,
+        zpd_mode="excess_nll",
+        arm_ref_losses=[1.40, 3.80],  # arm 0: clean STEM (low ref), arm 1: noisy junk (high ref)
+        use_prior_weights=False,
+    )
+    sched_exc = SoftenedZPDLPScheduler(arm_names=["clean_stem", "noisy_junk"], base_priors=[0.5, 0.5], cfg=cfg_exc)
+    sched_exc.update(step=0, arm_losses=[2.20, 3.82])
+    w_exc = sched_exc.update(step=250, arm_losses=[1.85, 3.81])
+    assert w_exc[0] > 0.62 > w_exc[1], f"Clean learnable STEM ({w_exc[0]:.3f}) must beat irreducible noise ({w_exc[1]:.3f})"
+
+    # 4. Validate new 350M Cross-Talk YAML configs parse cleanly through TrainingArgs
+    repo_root = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
+    for rel_yml in (
+        "configs/auto_curriculum/ac_350M_bpe_cl100k_zpd_lp_crosstalk.yml",
+        "configs/auto_curriculum/ac_350M_compact4k_conv_s1_zpd_lp_crosstalk.yml",
+    ):
+        parsed = TrainingArgs(**load_yaml(os.path.join(repo_root, rel_yml)))
+        assert parsed.zpd_lp_args.enabled is True
+        assert parsed.zpd_lp_args.enable_task_crosstalk is True
